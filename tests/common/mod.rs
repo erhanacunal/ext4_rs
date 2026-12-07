@@ -2,10 +2,42 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Command;
+use std::task::{Context, Poll, Waker};
 
 use ext4_rs::{BLOCK_SIZE, BlockDevice, IoError};
+
+/// Runs a future to completion on this thread (the tests' whole executor): polls it until it
+/// is ready, with a waker that does nothing.
+pub fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = Box::pin(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+/// A future that is pending once, as a device waiting for DMA would be: every I/O of
+/// [`MemDisk`] goes through one, so the file system's futures really suspend and resume.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
 
 /// A sparse in-memory disk. With `log`, every write and flush is recorded, so a test can
 /// rebuild the disk as it was at any point (a power loss there).
@@ -70,7 +102,8 @@ impl MemDisk {
 }
 
 impl BlockDevice for MemDisk {
-    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+    async fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        YieldOnce(false).await;
         assert!(buf.len() % BLOCK_SIZE == 0 && !buf.is_empty());
         for (i, chunk) in buf.chunks_mut(BLOCK_SIZE).enumerate() {
             let b = block + i as u64;
@@ -83,7 +116,8 @@ impl BlockDevice for MemDisk {
         Ok(())
     }
 
-    fn write(&mut self, block: u64, data: &[u8]) -> Result<(), IoError> {
+    async fn write(&mut self, block: u64, data: &[u8]) -> Result<(), IoError> {
+        YieldOnce(false).await;
         assert!(data.len() % BLOCK_SIZE == 0 && !data.is_empty());
         if let Some(n) = &mut self.fail_after {
             if *n == 0 {
@@ -106,7 +140,8 @@ impl BlockDevice for MemDisk {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), IoError> {
+    async fn flush(&mut self) -> Result<(), IoError> {
+        YieldOnce(false).await;
         if let Some(log) = &mut self.log {
             log.push(Event::Flush);
         }

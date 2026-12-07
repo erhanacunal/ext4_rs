@@ -44,8 +44,8 @@ fn bit(map: &[u8], i: u64) -> bool {
 impl<D: BlockDevice> Ext4<D> {
     /// Commits what is pending, then checks the whole file system. An `Err` is a structure too
     /// broken to go on (or the device failing); everything else is in the report.
-    pub fn check(&mut self) -> Result<CheckReport> {
-        self.sync()?;
+    pub async fn check(&mut self) -> Result<CheckReport> {
+        self.sync().await?;
         let mut r = CheckReport::default();
         let blocks = self.geo.blocks;
         let mut owned = vec![0u8; blocks.div_ceil(8) as usize];
@@ -72,14 +72,14 @@ impl<D: BlockDevice> Ext4<D> {
         let mut dirs = vec![(ROOT_INO, ROOT_INO)];
         reached.insert(ROOT_INO);
         reached.insert(JOURNAL_INO);
-        let journal = self.read_inode(JOURNAL_INO)?;
+        let journal = self.read_inode(JOURNAL_INO).await?;
         self.extent_walk(JOURNAL_INO, &journal, &mut |start, len, _| {
             claim(&mut r, JOURNAL_INO, start, len);
             Ok(())
-        })?;
+        }).await?;
         while let Some((ino, parent)) = dirs.pop() {
             r.dirs += 1;
-            let inode = self.read_inode(ino)?;
+            let inode = self.read_inode(ino).await?;
             if !inode.is_dir() {
                 r.problem(format!("inode {} is linked as a directory but is not one", ino));
                 continue;
@@ -89,7 +89,7 @@ impl<D: BlockDevice> Ext4<D> {
                 used += len as u64;
                 claim(&mut r, ino, start, len);
                 Ok(())
-            })?;
+            }).await?;
             if inode.size() != end as u64 * BLOCK_SIZE as u64 {
                 r.problem(format!("directory {}: size {} for {} blocks", ino, inode.size(), end));
             }
@@ -100,7 +100,7 @@ impl<D: BlockDevice> Ext4<D> {
             self.dir_for_each(ino, &inode, |name, child, ft| {
                 entries.push((name.to_vec(), child, ft));
                 true
-            })?;
+            }).await?;
             let mut subdirs = 0u32;
             for (name, child, ft) in entries {
                 if name == b"." {
@@ -140,7 +140,7 @@ impl<D: BlockDevice> Ext4<D> {
                 continue;
             }
             r.files += 1;
-            let inode = self.read_inode(ino)?;
+            let inode = self.read_inode(ino).await?;
             if !inode.is_file() {
                 r.problem(format!("inode {} is linked as a file but is not one", ino));
                 continue;
@@ -153,7 +153,7 @@ impl<D: BlockDevice> Ext4<D> {
                 used += len as u64;
                 claim(&mut r, ino, start, len);
                 Ok(())
-            })?;
+            }).await?;
             if end as u64 > inode.size().div_ceil(BLOCK_SIZE as u64) {
                 r.problem(format!("file {}: blocks past its size {}", ino, inode.size()));
             }
@@ -168,7 +168,7 @@ impl<D: BlockDevice> Ext4<D> {
         let (mut free_blocks, mut free_inodes) = (0u64, 0u32);
         for g in 0..self.geo.groups {
             let base = self.geo.group_start(g);
-            let map = self.cache.get(&mut self.dev, self.geo.block_bitmap(g))?.to_vec();
+            let map = self.cache.get(&mut self.dev, self.geo.block_bitmap(g)).await?.to_vec();
             let mut free = 0u32;
             let mut wrong = 0u32;
             for i in 0..self.geo.group_blocks(g) {
@@ -192,7 +192,7 @@ impl<D: BlockDevice> Ext4<D> {
             }
             free_blocks += free as u64;
 
-            let map = self.cache.get(&mut self.dev, self.geo.block_bitmap(g) + 1)?.to_vec();
+            let map = self.cache.get(&mut self.dev, self.geo.block_bitmap(g) + 1).await?.to_vec();
             let mut free = 0u32;
             for i in 0..ipg {
                 let ino = g * ipg + i + 1;

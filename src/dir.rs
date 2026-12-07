@@ -88,19 +88,19 @@ impl<D: BlockDevice> Ext4<D> {
         Ok((size / BLOCK_SIZE as u64) as u32)
     }
 
-    fn dir_block(&mut self, ino: Ino, inode: &Inode, i: u32) -> Result<u64> {
-        match self.extent_map(ino, inode, i)? {
+    async fn dir_block(&mut self, ino: Ino, inode: &Inode, i: u32) -> Result<u64> {
+        match self.extent_map(ino, inode, i).await? {
             Mapping::Mapped(p, _) => Ok(p),
             Mapping::Hole(_) => Err(Error::Corrupt("hole in a directory")),
         }
     }
 
     /// Calls `f(name, inode, file type)` for each entry until it returns `false`.
-    pub(crate) fn dir_for_each(&mut self, ino: Ino, inode: &Inode, mut f: impl FnMut(&[u8], Ino, u8) -> bool) -> Result<()> {
+    pub(crate) async fn dir_for_each(&mut self, ino: Ino, inode: &Inode, mut f: impl FnMut(&[u8], Ino, u8) -> bool) -> Result<()> {
         let seed = self.dir_seed(ino, inode);
         for i in 0..Self::dir_block_count(inode)? {
-            let p = self.dir_block(ino, inode, i)?;
-            let b = self.cache.get(&mut self.dev, p)?;
+            let p = self.dir_block(ino, inode, i).await?;
+            let b = self.cache.get(&mut self.dev, p).await?;
             for e in entries(b, seed)? {
                 if e.ino != 0 && !f(&b[e.at + 8..e.at + 8 + e.name_len], e.ino, e.ft) {
                     return Ok(());
@@ -111,11 +111,11 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Finds `name`: its block, entry offset, inode and file type.
-    fn dir_find(&mut self, ino: Ino, inode: &Inode, name: &[u8]) -> Result<Option<(u64, usize, Ino, u8)>> {
+    async fn dir_find(&mut self, ino: Ino, inode: &Inode, name: &[u8]) -> Result<Option<(u64, usize, Ino, u8)>> {
         let seed = self.dir_seed(ino, inode);
         for i in 0..Self::dir_block_count(inode)? {
-            let p = self.dir_block(ino, inode, i)?;
-            let b = self.cache.get(&mut self.dev, p)?;
+            let p = self.dir_block(ino, inode, i).await?;
+            let b = self.cache.get(&mut self.dev, p).await?;
             for e in entries(b, seed)? {
                 if e.ino != 0 && &b[e.at + 8..e.at + 8 + e.name_len] == name {
                     return Ok(Some((p, e.at, e.ino, e.ft)));
@@ -125,36 +125,36 @@ impl<D: BlockDevice> Ext4<D> {
         Ok(None)
     }
 
-    pub(crate) fn dir_lookup(&mut self, ino: Ino, inode: &Inode, name: &[u8]) -> Result<Option<(Ino, u8)>> {
-        Ok(self.dir_find(ino, inode, name)?.map(|(_, _, i, ft)| (i, ft)))
+    pub(crate) async fn dir_lookup(&mut self, ino: Ino, inode: &Inode, name: &[u8]) -> Result<Option<(Ino, u8)>> {
+        Ok(self.dir_find(ino, inode, name).await?.map(|(_, _, i, ft)| (i, ft)))
     }
 
-    pub(crate) fn dir_is_empty(&mut self, ino: Ino, inode: &Inode) -> Result<bool> {
+    pub(crate) async fn dir_is_empty(&mut self, ino: Ino, inode: &Inode) -> Result<bool> {
         let mut empty = true;
         self.dir_for_each(ino, inode, |name, _, _| {
             empty = name == b"." || name == b"..";
             empty
-        })?;
+        }).await?;
         Ok(empty)
     }
 
     /// Adds `name` → `child` (the name must not exist). May grow the directory by a block;
     /// the caller writes the directory's inode.
-    pub(crate) fn dir_add(&mut self, ino: Ino, inode: &mut Inode, name: &[u8], child: Ino, ft: u8) -> Result<()> {
+    pub(crate) async fn dir_add(&mut self, ino: Ino, inode: &mut Inode, name: &[u8], child: Ino, ft: u8) -> Result<()> {
         let seed = self.dir_seed(ino, inode);
         let need = needed(name.len());
         let blocks = Self::dir_block_count(inode)?;
         for i in 0..blocks {
-            let p = self.dir_block(ino, inode, i)?;
+            let p = self.dir_block(ino, inode, i).await?;
             let slot = {
-                let b = self.cache.get(&mut self.dev, p)?;
+                let b = self.cache.get(&mut self.dev, p).await?;
                 entries(b, seed)?.into_iter().find_map(|e| {
                     let used = if e.ino == 0 { 0 } else { needed(e.name_len) };
                     (e.rec_len - used >= need).then_some((e, used))
                 })
             };
             if let Some((e, used)) = slot {
-                let b = self.cache.get_mut(&mut self.dev, p)?;
+                let b = self.cache.get_mut(&mut self.dev, p).await?;
                 if used == 0 {
                     put_entry(b, e.at, child, e.rec_len, name, ft);
                 } else {
@@ -168,23 +168,23 @@ impl<D: BlockDevice> Ext4<D> {
         // A new block at the end.
         let goal = match blocks {
             0 => 0,
-            n => self.dir_block(ino, inode, n - 1)? + 1,
+            n => self.dir_block(ino, inode, n - 1).await? + 1,
         };
-        let (p, _) = self.alloc_blocks_for(goal, 1, true)?;
+        let (p, _) = self.alloc_blocks_for(goal, 1, true).await?;
         let b = self.cache.zeroed(p);
         put_entry(b, 0, child, TAIL_AT, name, ft);
         seal(b, seed);
-        self.extent_insert(ino, inode, blocks, p, 1)?;
+        self.extent_insert(ino, inode, blocks, p, 1).await?;
         inode.add_blocks(1);
         inode.set_size((blocks as u64 + 1) * BLOCK_SIZE as u64);
         Ok(())
     }
 
     /// Removes `name` (blocks are not given back; the directory keeps its size).
-    pub(crate) fn dir_remove(&mut self, ino: Ino, inode: &Inode, name: &[u8]) -> Result<()> {
+    pub(crate) async fn dir_remove(&mut self, ino: Ino, inode: &Inode, name: &[u8]) -> Result<()> {
         let seed = self.dir_seed(ino, inode);
-        let (p, at, _, _) = self.dir_find(ino, inode, name)?.ok_or(Error::NotFound)?;
-        let b = self.cache.get_mut(&mut self.dev, p)?;
+        let (p, at, _, _) = self.dir_find(ino, inode, name).await?.ok_or(Error::NotFound)?;
+        let b = self.cache.get_mut(&mut self.dev, p).await?;
         let list = entries(b, seed)?;
         let i = list.iter().position(|e| e.at == at).unwrap();
         if i == 0 {
@@ -199,10 +199,10 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Points the existing entry `name` at `child`.
-    pub(crate) fn dir_set_entry(&mut self, ino: Ino, inode: &Inode, name: &[u8], child: Ino, ft: u8) -> Result<()> {
+    pub(crate) async fn dir_set_entry(&mut self, ino: Ino, inode: &Inode, name: &[u8], child: Ino, ft: u8) -> Result<()> {
         let seed = self.dir_seed(ino, inode);
-        let (p, at, _, _) = self.dir_find(ino, inode, name)?.ok_or(Error::NotFound)?;
-        let b = self.cache.get_mut(&mut self.dev, p)?;
+        let (p, at, _, _) = self.dir_find(ino, inode, name).await?.ok_or(Error::NotFound)?;
+        let b = self.cache.get_mut(&mut self.dev, p).await?;
         set_le32(b, at, child);
         b[at + 7] = ft;
         seal(b, seed);

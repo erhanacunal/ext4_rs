@@ -3,7 +3,10 @@
 //! The root is the inode's `i_block` (4 entries); other nodes are blocks (340 entries and a
 //! checksum tail). Index entries point at the node below; leaves hold extents of up to 32768
 //! blocks. Unwritten extents are never made, and refused when met.
+//!
+//! The tree walks recurse through `Box::pin`: an async fn cannot hold its own future inline.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::bytes::*;
@@ -128,14 +131,14 @@ fn child_index(node: &Node, lblk: u32) -> usize {
 }
 
 impl<D: BlockDevice> Ext4<D> {
-    fn load_node(&mut self, inode: &Inode, seed: u32, at: Loc) -> Result<Node> {
+    async fn load_node(&mut self, inode: &Inode, seed: u32, at: Loc) -> Result<Node> {
         match at {
             Loc::Root => parse(inode.i_block()),
             Loc::Block(nr) => {
                 if nr >= self.geo.blocks {
                     return Err(Error::Corrupt("extent node past the end"));
                 }
-                let b = self.cache.get(&mut self.dev, nr)?;
+                let b = self.cache.get(&mut self.dev, nr).await?;
                 if le32(b, TAIL) != crc32c(seed, &b[..TAIL]) {
                     return Err(Error::Corrupt("extent block checksum"));
                 }
@@ -148,11 +151,11 @@ impl<D: BlockDevice> Ext4<D> {
         }
     }
 
-    fn store_node(&mut self, inode: &mut Inode, seed: u32, at: Loc, node: &Node) -> Result<()> {
+    async fn store_node(&mut self, inode: &mut Inode, seed: u32, at: Loc, node: &Node) -> Result<()> {
         match at {
             Loc::Root => serialize(node, inode.i_block_mut()),
             Loc::Block(nr) => {
-                let b = self.cache.get_mut(&mut self.dev, nr)?;
+                let b = self.cache.get_mut(&mut self.dev, nr).await?;
                 serialize(node, b);
                 let c = crc32c(seed, &b[..TAIL]);
                 set_le32(b, TAIL, c);
@@ -162,17 +165,17 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// A new tree node block, near `goal`.
-    fn alloc_node(&mut self, inode: &mut Inode, goal: u64) -> Result<u64> {
-        let (nr, _) = self.alloc_blocks_for(goal, 1, true)?;
+    async fn alloc_node(&mut self, inode: &mut Inode, goal: u64) -> Result<u64> {
+        let (nr, _) = self.alloc_blocks_for(goal, 1, true).await?;
         self.cache.zeroed(nr);
         inode.add_blocks(1);
         Ok(nr)
     }
 
     /// What logical block `lblk` of the inode maps to.
-    pub(crate) fn extent_map(&mut self, ino: Ino, inode: &Inode, lblk: u32) -> Result<Mapping> {
+    pub(crate) async fn extent_map(&mut self, ino: Ino, inode: &Inode, lblk: u32) -> Result<Mapping> {
         let seed = Inode::seed(self.seed, ino, inode.generation());
-        let mut node = self.load_node(inode, seed, Loc::Root)?;
+        let mut node = self.load_node(inode, seed, Loc::Root).await?;
         // The first logical block past this subtree.
         let mut bound = u32::MAX;
         while node.depth > 0 {
@@ -187,7 +190,7 @@ impl<D: BlockDevice> Ext4<D> {
                 bound = bound.min(next.lblk);
             }
             let depth = node.depth;
-            node = self.load_node(inode, seed, Loc::Block(node.entries[i].ptr))?;
+            node = self.load_node(inode, seed, Loc::Block(node.entries[i].ptr)).await?;
             if node.depth != depth - 1 {
                 return Err(Error::Corrupt("extent tree depth"));
             }
@@ -207,13 +210,13 @@ impl<D: BlockDevice> Ext4<D> {
     /// Calls `f(start, len, data)` for every block run the inode's tree uses: its node blocks
     /// (`data` false, one each) and its extents. Returns the logical block after the last
     /// extent (0 for none).
-    pub(crate) fn extent_walk(&mut self, ino: Ino, inode: &Inode, f: &mut dyn FnMut(u64, u32, bool) -> Result<()>) -> Result<u32> {
+    pub(crate) async fn extent_walk(&mut self, ino: Ino, inode: &Inode, f: &mut dyn FnMut(u64, u32, bool) -> Result<()>) -> Result<u32> {
         let seed = Inode::seed(self.seed, ino, inode.generation());
-        let root = self.load_node(inode, seed, Loc::Root)?;
-        self.walk_rec(inode, seed, root, f)
+        let root = self.load_node(inode, seed, Loc::Root).await?;
+        self.walk_rec(inode, seed, root, f).await
     }
 
-    fn walk_rec(&mut self, inode: &Inode, seed: u32, node: Node, f: &mut dyn FnMut(u64, u32, bool) -> Result<()>) -> Result<u32> {
+    async fn walk_rec(&mut self, inode: &Inode, seed: u32, node: Node, f: &mut dyn FnMut(u64, u32, bool) -> Result<()>) -> Result<u32> {
         let mut end = 0u32;
         if node.depth == 0 {
             for e in &node.entries {
@@ -224,28 +227,28 @@ impl<D: BlockDevice> Ext4<D> {
         }
         for e in &node.entries {
             f(e.ptr, 1, false)?;
-            let child = self.load_node(inode, seed, Loc::Block(e.ptr))?;
+            let child = self.load_node(inode, seed, Loc::Block(e.ptr)).await?;
             if child.depth != node.depth - 1 {
                 return Err(Error::Corrupt("extent tree depth"));
             }
             if child.entries.first().is_some_and(|c| c.lblk < e.lblk) {
                 return Err(Error::Corrupt("extent index key"));
             }
-            end = end.max(self.walk_rec(inode, seed, child, f)?);
+            end = end.max(Box::pin(self.walk_rec(inode, seed, child, f)).await?);
         }
         Ok(end)
     }
 
     /// Maps logical blocks `lblk..lblk + len` (unmapped now) to physical `pblk..`. Tree blocks
     /// it allocates are added to the inode's block count; the caller writes the inode.
-    pub(crate) fn extent_insert(&mut self, ino: Ino, inode: &mut Inode, lblk: u32, pblk: u64, len: u32) -> Result<()> {
+    pub(crate) async fn extent_insert(&mut self, ino: Ino, inode: &mut Inode, lblk: u32, pblk: u64, len: u32) -> Result<()> {
         let seed = Inode::seed(self.seed, ino, inode.generation());
         let mut l = lblk;
         let mut p = pblk;
         let mut left = len;
         while left > 0 {
             let n = left.min(MAX_LEN);
-            let split = self.insert_rec(inode, seed, Loc::Root, Entry { lblk: l, len: n, ptr: p })?;
+            let split = self.insert_rec(inode, seed, Loc::Root, Entry { lblk: l, len: n, ptr: p }).await?;
             debug_assert!(split.is_none());
             l += n;
             p += n as u64;
@@ -256,8 +259,8 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Inserts `ext` under `at`; returns the index entry of a new right sibling when `at` (not
     /// the root) had to split.
-    fn insert_rec(&mut self, inode: &mut Inode, seed: u32, at: Loc, ext: Entry) -> Result<Option<Entry>> {
-        let mut node = self.load_node(inode, seed, at)?;
+    async fn insert_rec(&mut self, inode: &mut Inode, seed: u32, at: Loc, ext: Entry) -> Result<Option<Entry>> {
+        let mut node = self.load_node(inode, seed, at).await?;
         let pos;
         if node.depth == 0 {
             pos = node.entries.iter().position(|e| e.lblk > ext.lblk).unwrap_or(node.entries.len());
@@ -297,7 +300,7 @@ impl<D: BlockDevice> Ext4<D> {
             }
             let i = child_index(&node, ext.lblk);
             let child = node.entries[i].ptr;
-            let split = self.insert_rec(inode, seed, Loc::Block(child), ext)?;
+            let split = Box::pin(self.insert_rec(inode, seed, Loc::Block(child), ext)).await?;
             let key_moved = ext.lblk < node.entries[i].lblk;
             if key_moved {
                 node.entries[i].lblk = ext.lblk;
@@ -307,7 +310,7 @@ impl<D: BlockDevice> Ext4<D> {
                 Some(s) => node.entries.insert(pos, s),
                 None => {
                     if key_moved {
-                        self.store_node(inode, seed, at, &node)?;
+                        self.store_node(inode, seed, at, &node).await?;
                     }
                     return Ok(None);
                 }
@@ -315,7 +318,7 @@ impl<D: BlockDevice> Ext4<D> {
         }
 
         if node.entries.len() <= node.max as usize {
-            self.store_node(inode, seed, at, &node)?;
+            self.store_node(inode, seed, at, &node).await?;
             return Ok(None);
         }
         if node.depth + 1 > MAX_DEPTH {
@@ -325,25 +328,25 @@ impl<D: BlockDevice> Ext4<D> {
         match at {
             Loc::Root => {
                 // The root moves down into a new block; the root becomes an index over it.
-                let nr = self.alloc_node(inode, goal)?;
+                let nr = self.alloc_node(inode, goal).await?;
                 let child = Node { depth: node.depth, max: BLOCK_MAX, entries: node.entries };
-                self.store_node(inode, seed, Loc::Block(nr), &child)?;
+                self.store_node(inode, seed, Loc::Block(nr), &child).await?;
                 let root = Node {
                     depth: child.depth + 1,
                     max: ROOT_MAX,
                     entries: alloc::vec![Entry { lblk: child.entries[0].lblk, len: 0, ptr: nr }],
                 };
-                self.store_node(inode, seed, Loc::Root, &root)?;
+                self.store_node(inode, seed, Loc::Root, &root).await?;
                 Ok(None)
             }
             Loc::Block(_) => {
                 // Appending (the usual case) moves only the new entry right; otherwise halve.
                 let k = if pos == node.entries.len() - 1 { pos } else { node.entries.len() / 2 };
                 let right_entries = node.entries.split_off(k);
-                let nr = self.alloc_node(inode, goal)?;
+                let nr = self.alloc_node(inode, goal).await?;
                 let right = Node { depth: node.depth, max: BLOCK_MAX, entries: right_entries };
-                self.store_node(inode, seed, Loc::Block(nr), &right)?;
-                self.store_node(inode, seed, at, &node)?;
+                self.store_node(inode, seed, Loc::Block(nr), &right).await?;
+                self.store_node(inode, seed, at, &node).await?;
                 Ok(Some(Entry { lblk: right.entries[0].lblk, len: 0, ptr: nr }))
             }
         }
@@ -351,28 +354,28 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Unmaps and frees every block from logical block `from` on (tree blocks that empty are
     /// freed too). The caller writes the inode.
-    pub(crate) fn extent_truncate(&mut self, ino: Ino, inode: &mut Inode, from: u32) -> Result<()> {
+    pub(crate) async fn extent_truncate(&mut self, ino: Ino, inode: &mut Inode, from: u32) -> Result<()> {
         let seed = Inode::seed(self.seed, ino, inode.generation());
-        self.truncate_rec(inode, seed, Loc::Root, from)?;
+        self.truncate_rec(inode, seed, Loc::Root, from).await?;
         Ok(())
     }
 
     /// Returns how many entries `at` keeps.
-    fn truncate_rec(&mut self, inode: &mut Inode, seed: u32, at: Loc, from: u32) -> Result<usize> {
-        let mut node = self.load_node(inode, seed, at)?;
+    async fn truncate_rec(&mut self, inode: &mut Inode, seed: u32, at: Loc, from: u32) -> Result<usize> {
+        let mut node = self.load_node(inode, seed, at).await?;
         let before = node.entries.len();
         let mut changed = false;
         if node.depth == 0 {
             while let Some(&e) = node.entries.last() {
                 if e.lblk >= from {
-                    self.free_blocks(e.ptr, e.len)?;
+                    self.free_blocks(e.ptr, e.len).await?;
                     inode.add_blocks(-(e.len as i64));
                     node.entries.pop();
                     changed = true;
                 } else {
                     if e.lblk + e.len > from {
                         let keep = from - e.lblk;
-                        self.free_blocks(e.ptr + keep as u64, e.len - keep)?;
+                        self.free_blocks(e.ptr + keep as u64, e.len - keep).await?;
                         inode.add_blocks(-((e.len - keep) as i64));
                         node.entries.last_mut().unwrap().len = keep;
                         changed = true;
@@ -389,9 +392,9 @@ impl<D: BlockDevice> Ext4<D> {
                 if end <= from && i + 1 < node.entries.len() {
                     break;
                 }
-                let kept = self.truncate_rec(inode, seed, Loc::Block(e.ptr), from)?;
+                let kept = Box::pin(self.truncate_rec(inode, seed, Loc::Block(e.ptr), from)).await?;
                 if kept == 0 {
-                    self.free_blocks(e.ptr, 1)?;
+                    self.free_blocks(e.ptr, 1).await?;
                     inode.add_blocks(-1);
                     node.entries.remove(i);
                     changed = true;
@@ -407,7 +410,7 @@ impl<D: BlockDevice> Ext4<D> {
             }
         }
         if changed || before != node.entries.len() {
-            self.store_node(inode, seed, at, &node)?;
+            self.store_node(inode, seed, at, &node).await?;
         }
         Ok(node.entries.len())
     }

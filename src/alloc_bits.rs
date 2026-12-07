@@ -30,7 +30,7 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Allocates up to `want` contiguous blocks (at least one), the first at or after `goal`
     /// if possible. `meta` blocks may use [`META_RESERVE`].
-    pub(crate) fn alloc_blocks_for(&mut self, goal: u64, want: u32, meta: bool) -> Result<(u64, u32)> {
+    pub(crate) async fn alloc_blocks_for(&mut self, goal: u64, want: u32, meta: bool) -> Result<(u64, u32)> {
         let reserve = if meta { 0 } else { META_RESERVE };
         if self.sb.free_blocks() <= reserve {
             return Err(Error::NoSpace);
@@ -58,7 +58,7 @@ impl<D: BlockDevice> Ext4<D> {
             let bitmap_block = self.geo.block_bitmap(g);
             let found = {
                 let freed = &self.freed;
-                let map = self.cache.get(&mut self.dev, bitmap_block)?;
+                let map = self.cache.get(&mut self.dev, bitmap_block).await?;
                 let mut i = from;
                 let mut hit = None;
                 while i < to {
@@ -79,7 +79,7 @@ impl<D: BlockDevice> Ext4<D> {
                 hit
             };
             if let Some((i, n)) = found {
-                let map = self.cache.get_mut(&mut self.dev, bitmap_block)?;
+                let map = self.cache.get_mut(&mut self.dev, bitmap_block).await?;
                 for b in i..i + n {
                     set_bit(map, b, true);
                 }
@@ -97,12 +97,12 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Data blocks: [`Self::alloc_blocks_for`] outside the reserve.
-    pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u32) -> Result<(u64, u32)> {
-        self.alloc_blocks_for(goal, want, false)
+    pub(crate) async fn alloc_blocks(&mut self, goal: u64, want: u32) -> Result<(u64, u32)> {
+        self.alloc_blocks_for(goal, want, false).await
     }
 
     /// Frees `start..start + len` (they must be in use) and forgets them in the cache.
-    pub(crate) fn free_blocks(&mut self, start: u64, len: u32) -> Result<()> {
+    pub(crate) async fn free_blocks(&mut self, start: u64, len: u32) -> Result<()> {
         let mut b = start;
         let end = start + len as u64;
         while b < end {
@@ -116,7 +116,7 @@ impl<D: BlockDevice> Ext4<D> {
             if b < base + self.geo.overhead(g) as u64 {
                 return Err(Error::Corrupt("freeing group metadata"));
             }
-            let map = self.cache.get_mut(&mut self.dev, self.geo.block_bitmap(g))?;
+            let map = self.cache.get_mut(&mut self.dev, self.geo.block_bitmap(g)).await?;
             for i in (b - base) as u32..(stop - base) as u32 {
                 if !bit(map, i) {
                     return Err(Error::Corrupt("freeing a free block"));
@@ -146,7 +146,7 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Allocates an inode, preferring group `goal`.
-    pub(crate) fn alloc_inode(&mut self, dir: bool, goal: u32) -> Result<Ino> {
+    pub(crate) async fn alloc_inode(&mut self, dir: bool, goal: u32) -> Result<Ino> {
         if self.sb.free_inodes() == 0 {
             return Err(Error::NoSpace);
         }
@@ -159,13 +159,13 @@ impl<D: BlockDevice> Ext4<D> {
             }
             let bitmap_block = self.geo.block_bitmap(g) + 1;
             let found = {
-                let map = self.cache.get(&mut self.dev, bitmap_block)?;
+                let map = self.cache.get(&mut self.dev, bitmap_block).await?;
                 (0..ipg).find(|&i| !bit(map, i))
             };
             let Some(i) = found else {
                 return Err(Error::Corrupt("inode bitmap full, descriptor not"));
             };
-            let map = self.cache.get_mut(&mut self.dev, bitmap_block)?;
+            let map = self.cache.get_mut(&mut self.dev, bitmap_block).await?;
             set_bit(map, i, true);
             let desc = &mut self.groups[g as usize];
             let free = desc.free_inodes() - 1;
@@ -188,10 +188,10 @@ impl<D: BlockDevice> Ext4<D> {
         Err(Error::NoSpace)
     }
 
-    pub(crate) fn free_inode(&mut self, ino: Ino, dir: bool) -> Result<()> {
+    pub(crate) async fn free_inode(&mut self, ino: Ino, dir: bool) -> Result<()> {
         let g = self.group_of_ino(ino);
         let i = (ino - 1) % self.geo.inodes_per_group;
-        let map = self.cache.get_mut(&mut self.dev, self.geo.block_bitmap(g) + 1)?;
+        let map = self.cache.get_mut(&mut self.dev, self.geo.block_bitmap(g) + 1).await?;
         if !bit(map, i) {
             return Err(Error::Corrupt("freeing a free inode"));
         }
@@ -212,19 +212,19 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Puts the superblock and the changed descriptors (with their bitmaps' checksums) in
     /// the cache, so the transaction carries them.
-    pub(crate) fn stage_counters(&mut self) -> Result<()> {
+    pub(crate) async fn stage_counters(&mut self) -> Result<()> {
         let ipg = self.geo.inodes_per_group;
         let groups: alloc::vec::Vec<u32> = self.dirty_groups.iter().copied().collect();
         for &g in &groups {
             let bb = self.geo.block_bitmap(g);
-            let bcsum = bitmap_checksum(self.seed, self.cache.get(&mut self.dev, bb)?, BLOCKS_PER_GROUP);
-            let icsum = bitmap_checksum(self.seed, self.cache.get(&mut self.dev, bb + 1)?, ipg);
+            let bcsum = bitmap_checksum(self.seed, self.cache.get(&mut self.dev, bb).await?, BLOCKS_PER_GROUP);
+            let icsum = bitmap_checksum(self.seed, self.cache.get(&mut self.dev, bb + 1).await?, ipg);
             let desc = &mut self.groups[g as usize];
             desc.set_u16(gd::BLOCK_BITMAP_CSUM, bcsum);
             desc.set_u16(gd::INODE_BITMAP_CSUM, icsum);
             desc.set_checksum(self.seed, g);
             let raw = desc.raw;
-            let block = self.cache.get_mut(&mut self.dev, 1 + (g / DESCS_PER_BLOCK) as u64)?;
+            let block = self.cache.get_mut(&mut self.dev, 1 + (g / DESCS_PER_BLOCK) as u64).await?;
             let at = (g % DESCS_PER_BLOCK) as usize * DESC_SIZE;
             block[at..at + DESC_SIZE].copy_from_slice(&raw);
         }
@@ -234,7 +234,7 @@ impl<D: BlockDevice> Ext4<D> {
             self.sb.set_u32(sb::WTIME, now);
             self.sb.set_checksum();
             let raw = self.sb.raw;
-            let block = self.cache.get_mut(&mut self.dev, 0)?;
+            let block = self.cache.get_mut(&mut self.dev, 0).await?;
             block[SB_OFFSET..SB_OFFSET + SB_SIZE].copy_from_slice(&raw);
             self.sb_dirty = false;
         }

@@ -89,6 +89,9 @@ pub struct Ext4<D: BlockDevice> {
     /// Whether mount found the file system not cleanly unmounted, and replayed a transaction.
     pub(crate) unclean: bool,
     pub(crate) replayed: bool,
+    /// A change or a commit is under way. Still set when the next operation starts, it means
+    /// that one's future was dropped part way (see [`Self::recover_cancelled`]).
+    pub(crate) busy: bool,
 }
 
 /// Checks one path component.
@@ -106,29 +109,29 @@ fn components(path: &str) -> impl Iterator<Item = &[u8]> {
 impl<D: BlockDevice> Ext4<D> {
     /// Mounts the file system on `dev`, replaying a committed transaction a power loss left
     /// in the journal.
-    pub fn mount(mut dev: D, options: MountOptions) -> Result<Self> {
+    pub async fn mount(mut dev: D, options: MountOptions) -> Result<Self> {
         let mut block0 = vec![0u8; BLOCK_SIZE];
-        dev.read(0, &mut block0)?;
+        dev.read(0, &mut block0).await?;
         let mut sb = Superblock { raw: block0[SB_OFFSET..SB_OFFSET + SB_SIZE].try_into().unwrap() };
         let geo = sb.check(dev.blocks())?;
         let seed = sb.csum_seed();
         let mut cache = Cache::new(options.cache_blocks);
 
         // The journal, before anything else is read: a replay may rewrite any block.
-        let journal_inode = read_inode_raw(&mut dev, &mut cache, &geo, seed, JOURNAL_INO)?;
+        let journal_inode = read_inode_raw(&mut dev, &mut cache, &geo, seed, JOURNAL_INO).await?;
         let unclean = sb.u32(sb::FEATURE_INCOMPAT) & INCOMPAT_RECOVER != 0;
-        let mut journal = Journal::open(&mut dev, &journal_inode, &sb.uuid())?;
-        let replayed = journal.replay(&mut dev)?;
+        let mut journal = Journal::open(&mut dev, &journal_inode, &sb.uuid()).await?;
+        let replayed = journal.replay(&mut dev).await?;
         if replayed {
             cache.clear();
-            dev.read(0, &mut block0)?;
+            dev.read(0, &mut block0).await?;
             sb = Superblock { raw: block0[SB_OFFSET..SB_OFFSET + SB_SIZE].try_into().unwrap() };
             sb.check(dev.blocks())?;
         }
 
         let mut groups = Vec::with_capacity(geo.groups as usize);
         for g in 0..geo.groups {
-            let block = cache.get(&mut dev, 1 + (g / DESCS_PER_BLOCK) as u64)?;
+            let block = cache.get(&mut dev, 1 + (g / DESCS_PER_BLOCK) as u64).await?;
             let at = (g % DESCS_PER_BLOCK) as usize * DESC_SIZE;
             let desc = GroupDesc { raw: block[at..at + DESC_SIZE].try_into().unwrap() };
             if desc.u16(gd::CHECKSUM) != desc.checksum(seed, g) {
@@ -164,6 +167,7 @@ impl<D: BlockDevice> Ext4<D> {
             commit_blocks,
             unclean,
             replayed,
+            busy: false,
         };
         fs.init_uninit_groups();
         // Mark it in use (as Linux does): needs_recovery until a clean unmount.
@@ -172,7 +176,7 @@ impl<D: BlockDevice> Ext4<D> {
         fs.sb.set_u32(sb::MTIME, now);
         let count = fs.sb.u16(sb::MNT_COUNT);
         fs.sb.set_u16(sb::MNT_COUNT, count.wrapping_add(1));
-        fs.write_sb_direct()?;
+        fs.write_sb_direct().await?;
         Ok(fs)
     }
 
@@ -204,11 +208,12 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Commits what is pending, marks the file system clean and hands the device back.
-    pub fn unmount(mut self) -> Result<D> {
-        self.commit()?;
+    pub async fn unmount(mut self) -> Result<D> {
+        self.recover_cancelled();
+        self.commit().await?;
         let incompat = self.sb.u32(sb::FEATURE_INCOMPAT);
         self.sb.set_u32(sb::FEATURE_INCOMPAT, incompat & !INCOMPAT_RECOVER);
-        self.write_sb_direct()?;
+        self.write_sb_direct().await?;
         Ok(self.dev)
     }
 
@@ -219,15 +224,15 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Writes the superblock to block 0 outside the journal (mount and unmount only, when the
     /// log is empty).
-    fn write_sb_direct(&mut self) -> Result<()> {
+    async fn write_sb_direct(&mut self) -> Result<()> {
         let now = self.dev.now();
         self.sb.set_u32(sb::WTIME, now);
         self.sb.set_checksum();
         let mut block = vec![0u8; BLOCK_SIZE];
-        self.dev.read(0, &mut block)?;
+        self.dev.read(0, &mut block).await?;
         block[SB_OFFSET..SB_OFFSET + SB_SIZE].copy_from_slice(&self.sb.raw);
-        self.dev.write(0, &block)?;
-        self.dev.flush()?;
+        self.dev.write(0, &block).await?;
+        self.dev.flush().await?;
         self.cache.invalidate(0);
         Ok(())
     }
@@ -256,26 +261,45 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Commits the running transaction once it is large.
-    pub(crate) fn maybe_commit(&mut self) -> Result<()> {
+    pub(crate) async fn maybe_commit(&mut self) -> Result<()> {
         if self.cache.dirty_count() + self.dirty_groups.len() + 2 >= self.commit_blocks {
-            self.commit()?;
+            self.commit().await?;
         }
         Ok(())
     }
 
     /// Commits the running transaction and makes everything written so far durable.
-    pub fn sync(&mut self) -> Result<()> {
+    pub async fn sync(&mut self) -> Result<()> {
+        self.recover_cancelled();
         self.writable()?;
-        self.commit()
+        self.commit().await
     }
 
-    /// Runs a change. An error after it changed the running transaction makes the file
+    /// Every public operation starts here. A change or commit whose future was dropped before
+    /// it finished left the running transaction half done: it must never commit, so it goes
+    /// and the file system turns read-only, as after a failed write (the journal keeps the
+    /// device as of the last commit).
+    pub(crate) fn recover_cancelled(&mut self) {
+        if self.busy {
+            self.busy = false;
+            self.failed = true;
+            self.cache.discard_dirty();
+        }
+    }
+
+    /// Starts a change: the change counter to hand to [`Self::end_change`].
+    fn begin_change(&mut self) -> Result<u64> {
+        self.recover_cancelled();
+        self.writable()?;
+        self.busy = true;
+        Ok(self.cache.changes)
+    }
+
+    /// Ends a change. An error after it changed the running transaction makes the file
     /// system read-only: the half-done transaction never commits, and the journal keeps the
     /// device as of the last commit.
-    fn change<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.writable()?;
-        let before = self.cache.changes;
-        let result = f(self);
+    fn end_change<T>(&mut self, before: u64, result: Result<T>) -> Result<T> {
+        self.busy = false;
         if result.is_err() && self.cache.changes != before.max(self.committed_at) {
             self.failed = true;
             self.cache.discard_dirty();
@@ -284,36 +308,48 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Creates an empty file; [`Error::Exists`] when the name is taken.
-    pub fn create(&mut self, path: &str) -> Result<Ino> {
-        self.change(|fs| fs.create_inner(path))
+    pub async fn create(&mut self, path: &str) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.create_inner(path).await;
+        self.end_change(before, result)
     }
 
     /// Creates an empty directory; [`Error::Exists`] when the name is taken.
-    pub fn mkdir(&mut self, path: &str) -> Result<Ino> {
-        self.change(|fs| fs.mkdir_inner(path))
+    pub async fn mkdir(&mut self, path: &str) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.mkdir_inner(path).await;
+        self.end_change(before, result)
     }
 
     /// Deletes a file or an empty directory.
-    pub fn remove(&mut self, path: &str) -> Result<()> {
-        self.change(|fs| fs.remove_inner(path))
+    pub async fn remove(&mut self, path: &str) -> Result<()> {
+        let before = self.begin_change()?;
+        let result = self.remove_inner(path).await;
+        self.end_change(before, result)
     }
 
     /// Renames `from` to `to`, replacing a file (or an empty directory, when `from` is one)
     /// that `to` names. One transaction: after a crash either name holds it, never both or
     /// none.
-    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        self.change(|fs| fs.rename_inner(from, to))
+    pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let before = self.begin_change()?;
+        let result = self.rename_inner(from, to).await;
+        self.end_change(before, result)
     }
 
     /// Writes `data` at `offset` (past the end leaves a hole that reads as zeros). Returns the
     /// bytes written: all of them, or fewer when the device fills up.
-    pub fn write_at(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize> {
-        self.change(|fs| fs.write_at_inner(ino, offset, data))
+    pub async fn write_at(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize> {
+        let before = self.begin_change()?;
+        let result = self.write_at_inner(ino, offset, data).await;
+        self.end_change(before, result)
     }
 
     /// Sets the file's length: shorter frees the blocks past it, longer leaves a hole.
-    pub fn set_len(&mut self, ino: Ino, len: u64) -> Result<()> {
-        self.change(|fs| fs.set_len_inner(ino, len))
+    pub async fn set_len(&mut self, ino: Ino, len: u64) -> Result<()> {
+        let before = self.begin_change()?;
+        let result = self.set_len_inner(ino, len).await;
+        self.end_change(before, result)
     }
 
     // ---- inodes ----
@@ -328,14 +364,14 @@ impl<D: BlockDevice> Ext4<D> {
         Ok((block, (index % INODES_PER_BLOCK) as usize * INODE_SIZE))
     }
 
-    pub(crate) fn read_inode(&mut self, ino: Ino) -> Result<Inode> {
-        read_inode_raw(&mut self.dev, &mut self.cache, &self.geo, self.seed, ino)
+    pub(crate) async fn read_inode(&mut self, ino: Ino) -> Result<Inode> {
+        read_inode_raw(&mut self.dev, &mut self.cache, &self.geo, self.seed, ino).await
     }
 
-    pub(crate) fn write_inode(&mut self, ino: Ino, inode: &mut Inode) -> Result<()> {
+    pub(crate) async fn write_inode(&mut self, ino: Ino, inode: &mut Inode) -> Result<()> {
         inode.set_checksum(self.seed, ino);
         let (block, at) = self.inode_location(ino)?;
-        let data = self.cache.get_mut(&mut self.dev, block)?;
+        let data = self.cache.get_mut(&mut self.dev, block).await?;
         data[at..at + INODE_SIZE].copy_from_slice(&inode.raw);
         Ok(())
     }
@@ -352,21 +388,21 @@ impl<D: BlockDevice> Ext4<D> {
     // ---- paths ----
 
     /// The inode `path` names, which must exist.
-    fn resolve(&mut self, path: &str) -> Result<Ino> {
+    async fn resolve(&mut self, path: &str) -> Result<Ino> {
         let mut ino = ROOT_INO;
         for name in components(path) {
             check_name(name)?;
-            let inode = self.read_inode(ino)?;
+            let inode = self.read_inode(ino).await?;
             if !inode.is_dir() {
                 return Err(Error::NotDir);
             }
-            ino = self.dir_lookup(ino, &inode, name)?.ok_or(Error::NotFound)?.0;
+            ino = self.dir_lookup(ino, &inode, name).await?.ok_or(Error::NotFound)?.0;
         }
         Ok(ino)
     }
 
     /// `path`'s parent directory (which must exist) and last component.
-    fn resolve_parent<'p>(&mut self, path: &'p str) -> Result<(Ino, Inode, &'p [u8])> {
+    async fn resolve_parent<'p>(&mut self, path: &'p str) -> Result<(Ino, Inode, &'p [u8])> {
         let path = path.trim_end_matches('/');
         let (parent, name) = match path.rfind('/') {
             Some(i) => (&path[..i], &path[i + 1..]),
@@ -374,8 +410,8 @@ impl<D: BlockDevice> Ext4<D> {
         };
         let name = name.as_bytes();
         check_name(name)?;
-        let ino = self.resolve(parent)?;
-        let inode = self.read_inode(ino)?;
+        let ino = self.resolve(parent).await?;
+        let inode = self.read_inode(ino).await?;
         if !inode.is_dir() {
             return Err(Error::NotDir);
         }
@@ -387,16 +423,18 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// The inode at `path`; `Ok(None)` when its last component does not exist (a missing
     /// directory on the way is [`Error::NotFound`]).
-    pub fn lookup(&mut self, path: &str) -> Result<Option<Ino>> {
+    pub async fn lookup(&mut self, path: &str) -> Result<Option<Ino>> {
+        self.recover_cancelled();
         if components(path).next().is_none() {
             return Ok(Some(ROOT_INO));
         }
-        let (dir, inode, name) = self.resolve_parent(path)?;
-        Ok(self.dir_lookup(dir, &inode, name)?.map(|(ino, _)| ino))
+        let (dir, inode, name) = self.resolve_parent(path).await?;
+        Ok(self.dir_lookup(dir, &inode, name).await?.map(|(ino, _)| ino))
     }
 
-    pub fn metadata(&mut self, ino: Ino) -> Result<Metadata> {
-        let inode = self.read_inode(ino)?;
+    pub async fn metadata(&mut self, ino: Ino) -> Result<Metadata> {
+        self.recover_cancelled();
+        let inode = self.read_inode(ino).await?;
         let kind = if inode.is_dir() {
             Kind::Dir
         } else if inode.is_file() {
@@ -409,8 +447,9 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Calls `f` for each entry of the directory `ino` (`.` and `..` left out) until it
     /// returns `false`.
-    pub fn read_dir(&mut self, ino: Ino, mut f: impl FnMut(&DirEntry) -> bool) -> Result<()> {
-        let inode = self.read_inode(ino)?;
+    pub async fn read_dir(&mut self, ino: Ino, mut f: impl FnMut(&DirEntry) -> bool) -> Result<()> {
+        self.recover_cancelled();
+        let inode = self.read_inode(ino).await?;
         if !inode.is_dir() {
             return Err(Error::NotDir);
         }
@@ -424,106 +463,106 @@ impl<D: BlockDevice> Ext4<D> {
                 _ => Kind::Other,
             };
             f(&DirEntry { name, ino, kind })
-        })
+        }).await
     }
 
     // ---- creating and removing ----
 
-    fn create_inner(&mut self, path: &str) -> Result<Ino> {
+    async fn create_inner(&mut self, path: &str) -> Result<Ino> {
         self.writable()?;
-        self.maybe_commit()?;
-        let (dir, mut dir_inode, name) = self.resolve_parent(path)?;
-        if self.dir_lookup(dir, &dir_inode, name)?.is_some() {
+        self.maybe_commit().await?;
+        let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
+        if self.dir_lookup(dir, &dir_inode, name).await?.is_some() {
             return Err(Error::Exists);
         }
-        let ino = self.alloc_inode(false, self.group_of_ino(dir))?;
+        let ino = self.alloc_inode(false, self.group_of_ino(dir)).await?;
         let now = self.now();
         let generation = self.next_generation();
         let mut inode = Inode::new(S_IFREG | 0o644, now, generation);
-        self.write_inode(ino, &mut inode)?;
-        self.dir_add(dir, &mut dir_inode, name, ino, FT_REG)?;
+        self.write_inode(ino, &mut inode).await?;
+        self.dir_add(dir, &mut dir_inode, name, ino, FT_REG).await?;
         dir_inode.touch(now);
-        self.write_inode(dir, &mut dir_inode)?;
+        self.write_inode(dir, &mut dir_inode).await?;
         Ok(ino)
     }
 
-    fn mkdir_inner(&mut self, path: &str) -> Result<Ino> {
+    async fn mkdir_inner(&mut self, path: &str) -> Result<Ino> {
         self.writable()?;
-        self.maybe_commit()?;
-        let (dir, mut dir_inode, name) = self.resolve_parent(path)?;
-        if self.dir_lookup(dir, &dir_inode, name)?.is_some() {
+        self.maybe_commit().await?;
+        let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
+        if self.dir_lookup(dir, &dir_inode, name).await?.is_some() {
             return Err(Error::Exists);
         }
         if dir_inode.links() >= 65000 {
             return Err(Error::NoSpace);
         }
-        let ino = self.alloc_inode(true, self.group_of_ino(dir))?;
+        let ino = self.alloc_inode(true, self.group_of_ino(dir)).await?;
         let now = self.now();
         let generation = self.next_generation();
         let mut inode = Inode::new(S_IFDIR | 0o755, now, generation);
         inode.set_links(2);
         let goal = self.geo.group_start(self.group_of_ino(ino));
-        let (block, _) = match self.alloc_blocks(goal, 1) {
+        let (block, _) = match self.alloc_blocks(goal, 1).await {
             Ok(b) => b,
             Err(e) => {
-                self.free_inode(ino, true)?;
+                self.free_inode(ino, true).await?;
                 return Err(e);
             }
         };
         let seed = Inode::seed(self.seed, ino, generation);
         dir::init_block(self.cache.zeroed(block), ino, dir, seed);
-        self.extent_insert(ino, &mut inode, 0, block, 1)?;
+        self.extent_insert(ino, &mut inode, 0, block, 1).await?;
         inode.add_blocks(1);
         inode.set_size(BLOCK_SIZE as u64);
-        self.write_inode(ino, &mut inode)?;
-        self.dir_add(dir, &mut dir_inode, name, ino, FT_DIR)?;
+        self.write_inode(ino, &mut inode).await?;
+        self.dir_add(dir, &mut dir_inode, name, ino, FT_DIR).await?;
         dir_inode.set_links(dir_inode.links() + 1);
         dir_inode.touch(now);
-        self.write_inode(dir, &mut dir_inode)?;
+        self.write_inode(dir, &mut dir_inode).await?;
         Ok(ino)
     }
 
     /// Frees an inode and everything it holds (its last link is gone).
-    fn release(&mut self, ino: Ino, mut inode: Inode) -> Result<()> {
-        self.extent_truncate(ino, &mut inode, 0)?;
+    async fn release(&mut self, ino: Ino, mut inode: Inode) -> Result<()> {
+        self.extent_truncate(ino, &mut inode, 0).await?;
         let dir = inode.is_dir();
         let now = self.now();
         inode.set_links(0);
         inode.set_size(0);
         inode.set_dtime(now);
-        self.write_inode(ino, &mut inode)?;
-        self.free_inode(ino, dir)
+        self.write_inode(ino, &mut inode).await?;
+        self.free_inode(ino, dir).await
     }
 
-    fn remove_inner(&mut self, path: &str) -> Result<()> {
+    async fn remove_inner(&mut self, path: &str) -> Result<()> {
         self.writable()?;
-        self.maybe_commit()?;
-        let (dir, mut dir_inode, name) = self.resolve_parent(path)?;
-        let (ino, _) = self.dir_lookup(dir, &dir_inode, name)?.ok_or(Error::NotFound)?;
-        let inode = self.read_inode(ino)?;
-        if inode.is_dir() && !self.dir_is_empty(ino, &inode)? {
+        self.maybe_commit().await?;
+        let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
+        let (ino, _) = self.dir_lookup(dir, &dir_inode, name).await?.ok_or(Error::NotFound)?;
+        let inode = self.read_inode(ino).await?;
+        if inode.is_dir() && !self.dir_is_empty(ino, &inode).await? {
             return Err(Error::NotEmpty);
         }
-        self.dir_remove(dir, &dir_inode, name)?;
+        self.dir_remove(dir, &dir_inode, name).await?;
         let now = self.now();
         if inode.is_dir() {
             dir_inode.set_links(dir_inode.links() - 1);
         }
         dir_inode.touch(now);
-        self.write_inode(dir, &mut dir_inode)?;
-        self.release(ino, inode)
+        self.write_inode(dir, &mut dir_inode).await?;
+        self.release(ino, inode).await
     }
 
-    fn rename_inner(&mut self, from: &str, to: &str) -> Result<()> {
+    async fn rename_inner(&mut self, from: &str, to: &str) -> Result<()> {
         self.writable()?;
-        self.maybe_commit()?;
-        let (from_dir, from_dir_inode, from_name) = self.resolve_parent(from)?;
-        let (ino, ft) = self.dir_lookup(from_dir, &from_dir_inode, from_name)?.ok_or(Error::NotFound)?;
-        let (to_dir, to_dir_inode, to_name) = self.resolve_parent(to)?;
+        self.maybe_commit().await?;
+        let (from_dir, from_dir_inode, from_name) = self.resolve_parent(from).await?;
+        let (ino, ft) = self.dir_lookup(from_dir, &from_dir_inode, from_name).await?.ok_or(Error::NotFound)?;
+        let (to_dir, to_dir_inode, to_name) = self.resolve_parent(to).await?;
         if from_dir == to_dir && from_name == to_name {
             return Ok(());
         }
-        let inode = self.read_inode(ino)?;
+        let inode = self.read_inode(ino).await?;
         let moving_dir = inode.is_dir();
         if moving_dir && from_dir != to_dir {
             // Not into itself: walk up from the new parent.
@@ -532,17 +571,17 @@ impl<D: BlockDevice> Ext4<D> {
                 if up == ino {
                     return Err(Error::BadName);
                 }
-                let up_inode = self.read_inode(up)?;
-                up = self.dir_lookup(up, &up_inode, b"..")?.ok_or(Error::Corrupt("no .."))?.0;
+                let up_inode = self.read_inode(up).await?;
+                up = self.dir_lookup(up, &up_inode, b"..").await?.ok_or(Error::Corrupt("no .."))?.0;
             }
         }
-        let replaced = self.dir_lookup(to_dir, &to_dir_inode, to_name)?;
+        let replaced = self.dir_lookup(to_dir, &to_dir_inode, to_name).await?;
         if let Some((old, _)) = replaced {
-            let old_inode = self.read_inode(old)?;
+            let old_inode = self.read_inode(old).await?;
             match (moving_dir, old_inode.is_dir()) {
                 (false, true) => return Err(Error::IsDir),
                 (true, false) => return Err(Error::NotDir),
-                (true, true) if !self.dir_is_empty(old, &old_inode)? => return Err(Error::NotEmpty),
+                (true, true) if !self.dir_is_empty(old, &old_inode).await? => return Err(Error::NotEmpty),
                 _ => {}
             }
         }
@@ -551,37 +590,37 @@ impl<D: BlockDevice> Ext4<D> {
         // step changes them.
         let mut to_dir_inode = to_dir_inode;
         if let Some((old, _)) = replaced {
-            self.dir_set_entry(to_dir, &to_dir_inode, to_name, ino, ft)?;
-            let old_inode = self.read_inode(old)?;
+            self.dir_set_entry(to_dir, &to_dir_inode, to_name, ino, ft).await?;
+            let old_inode = self.read_inode(old).await?;
             if old_inode.is_dir() {
                 to_dir_inode.set_links(to_dir_inode.links() - 1);
             }
-            self.release(old, old_inode)?;
+            self.release(old, old_inode).await?;
         } else {
-            self.dir_add(to_dir, &mut to_dir_inode, to_name, ino, ft)?;
+            self.dir_add(to_dir, &mut to_dir_inode, to_name, ino, ft).await?;
         }
         if moving_dir && from_dir != to_dir {
             to_dir_inode.set_links(to_dir_inode.links() + 1);
         }
         to_dir_inode.touch(now);
-        self.write_inode(to_dir, &mut to_dir_inode)?;
+        self.write_inode(to_dir, &mut to_dir_inode).await?;
 
-        let mut from_dir_inode = self.read_inode(from_dir)?;
-        self.dir_remove(from_dir, &from_dir_inode, from_name)?;
+        let mut from_dir_inode = self.read_inode(from_dir).await?;
+        self.dir_remove(from_dir, &from_dir_inode, from_name).await?;
         if moving_dir && from_dir != to_dir {
             from_dir_inode.set_links(from_dir_inode.links() - 1);
-            let moved = self.read_inode(ino)?;
-            self.dir_set_entry(ino, &moved, b"..", to_dir, FT_DIR)?;
+            let moved = self.read_inode(ino).await?;
+            self.dir_set_entry(ino, &moved, b"..", to_dir, FT_DIR).await?;
         }
         from_dir_inode.touch(now);
-        self.write_inode(from_dir, &mut from_dir_inode)?;
+        self.write_inode(from_dir, &mut from_dir_inode).await?;
         Ok(())
     }
 
     // ---- file contents ----
 
-    fn file_inode(&mut self, ino: Ino) -> Result<Inode> {
-        let inode = self.read_inode(ino)?;
+    async fn file_inode(&mut self, ino: Ino) -> Result<Inode> {
+        let inode = self.read_inode(ino).await?;
         if inode.is_dir() {
             return Err(Error::IsDir);
         }
@@ -592,8 +631,9 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// Reads from `offset`; returns the bytes read (fewer at the end of the file).
-    pub fn read_at(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let inode = self.file_inode(ino)?;
+    pub async fn read_at(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.recover_cancelled();
+        let inode = self.file_inode(ino).await?;
         let size = inode.size();
         if offset >= size {
             return Ok(0);
@@ -606,7 +646,7 @@ impl<D: BlockDevice> Ext4<D> {
             let pos = offset + done as u64;
             let lblk = (pos / bs) as u32;
             let in_block = (pos % bs) as usize;
-            let mapping = self.extent_map(ino, &inode, lblk)?;
+            let mapping = self.extent_map(ino, &inode, lblk).await?;
             let run = match mapping {
                 Mapping::Mapped(_, run) | Mapping::Hole(run) => run as u64,
             };
@@ -622,16 +662,16 @@ impl<D: BlockDevice> Ext4<D> {
                     let tmp = tmp.get_or_insert_with(|| vec![0; BLOCK_SIZE]);
                     let mut p = pblk;
                     if head > 0 {
-                        self.dev.read(p, tmp)?;
+                        self.dev.read(p, tmp).await?;
                         out[..head].copy_from_slice(&tmp[in_block..in_block + head]);
                         p += 1;
                     }
                     if whole > 0 {
-                        self.dev.read(p, &mut out[head..head + whole * BLOCK_SIZE])?;
+                        self.dev.read(p, &mut out[head..head + whole * BLOCK_SIZE]).await?;
                         p += whole as u64;
                     }
                     if tail > 0 {
-                        self.dev.read(p, tmp)?;
+                        self.dev.read(p, tmp).await?;
                         out[span - tail..].copy_from_slice(&tmp[..tail]);
                     }
                 }
@@ -643,9 +683,9 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Where a new block for logical block `lblk` of `ino` should go: after the block before
     /// it, else at the start of the inode's group.
-    fn data_goal(&mut self, ino: Ino, inode: &Inode, lblk: u32) -> Result<u64> {
+    async fn data_goal(&mut self, ino: Ino, inode: &Inode, lblk: u32) -> Result<u64> {
         if lblk > 0 {
-            if let Mapping::Mapped(p, _) = self.extent_map(ino, inode, lblk - 1)? {
+            if let Mapping::Mapped(p, _) = self.extent_map(ino, inode, lblk - 1).await? {
                 return Ok(p + 1);
             }
         }
@@ -653,7 +693,7 @@ impl<D: BlockDevice> Ext4<D> {
         Ok(self.geo.group_start(g) + self.geo.overhead(g) as u64)
     }
 
-    fn write_at_inner(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize> {
+    async fn write_at_inner(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize> {
         self.writable()?;
         let bs = BLOCK_SIZE as u64;
         let end = offset.checked_add(data.len() as u64).ok_or(Error::TooLarge)?;
@@ -663,19 +703,19 @@ impl<D: BlockDevice> Ext4<D> {
         let mut done = 0usize;
         let mut tmp = vec![0u8; BLOCK_SIZE];
         while done < data.len() {
-            self.maybe_commit()?;
-            let mut inode = self.file_inode(ino)?;
+            self.maybe_commit().await?;
+            let mut inode = self.file_inode(ino).await?;
             let pos = offset + done as u64;
             let lblk = (pos / bs) as u32;
             let in_block = (pos % bs) as usize;
             let left = data.len() - done;
             let blocks_left = ((in_block + left) as u64).div_ceil(bs) as u32;
             let want = blocks_left.min(WRITE_STEP);
-            let (pblk, run, fresh) = match self.extent_map(ino, &inode, lblk)? {
+            let (pblk, run, fresh) = match self.extent_map(ino, &inode, lblk).await? {
                 Mapping::Mapped(p, run) => (p, run.min(want), false),
                 Mapping::Hole(hole) => {
-                    let goal = self.data_goal(ino, &inode, lblk)?;
-                    match self.alloc_blocks(goal, hole.min(want)) {
+                    let goal = self.data_goal(ino, &inode, lblk).await?;
+                    match self.alloc_blocks(goal, hole.min(want)).await {
                         Ok((p, n)) => (p, n, true),
                         Err(Error::NoSpace) if done > 0 => break,
                         Err(e) => return Err(e),
@@ -684,13 +724,13 @@ impl<D: BlockDevice> Ext4<D> {
             };
             let span = ((run as u64 * bs) as usize - in_block).min(left);
             let src = &data[done..done + span];
-            if let Err(e) = self.write_blocks(pblk, in_block, src, fresh, &mut tmp) {
+            if let Err(e) = self.write_blocks(pblk, in_block, src, fresh, &mut tmp).await {
                 self.failed = true;
                 return Err(e);
             }
             if fresh {
-                if let Err(e) = self.extent_insert(ino, &mut inode, lblk, pblk, run) {
-                    self.free_blocks(pblk, run)?;
+                if let Err(e) = self.extent_insert(ino, &mut inode, lblk, pblk, run).await {
+                    self.free_blocks(pblk, run).await?;
                     if e == Error::NoSpace && done > 0 {
                         break;
                     }
@@ -704,7 +744,7 @@ impl<D: BlockDevice> Ext4<D> {
             if pos + span as u64 > inode.size() {
                 inode.set_size(pos + span as u64);
             }
-            self.write_inode(ino, &mut inode)?;
+            self.write_inode(ino, &mut inode).await?;
         }
         Ok(done)
     }
@@ -712,60 +752,60 @@ impl<D: BlockDevice> Ext4<D> {
     /// Writes `src` into the blocks from `pblk` on, starting `in_block` bytes into the first.
     /// `fresh` blocks were just allocated: their bytes outside `src` become zeros; otherwise
     /// they are kept (read first).
-    fn write_blocks(&mut self, pblk: u64, in_block: usize, src: &[u8], fresh: bool, tmp: &mut [u8]) -> Result<()> {
+    async fn write_blocks(&mut self, pblk: u64, in_block: usize, src: &[u8], fresh: bool, tmp: &mut [u8]) -> Result<()> {
         let head = if in_block != 0 { (BLOCK_SIZE - in_block).min(src.len()) } else { 0 };
         let whole = (src.len() - head) / BLOCK_SIZE;
         let tail = src.len() - head - whole * BLOCK_SIZE;
         let mut p = pblk;
         if head > 0 {
-            if fresh { tmp.fill(0) } else { self.dev.read(p, tmp)? }
+            if fresh { tmp.fill(0) } else { self.dev.read(p, tmp).await? }
             tmp[in_block..in_block + head].copy_from_slice(&src[..head]);
-            self.dev.write(p, tmp)?;
+            self.dev.write(p, tmp).await?;
             p += 1;
         }
         if whole > 0 {
-            self.dev.write(p, &src[head..head + whole * BLOCK_SIZE])?;
+            self.dev.write(p, &src[head..head + whole * BLOCK_SIZE]).await?;
             p += whole as u64;
         }
         if tail > 0 {
-            if fresh { tmp.fill(0) } else { self.dev.read(p, tmp)? }
+            if fresh { tmp.fill(0) } else { self.dev.read(p, tmp).await? }
             tmp[..tail].copy_from_slice(&src[src.len() - tail..]);
-            self.dev.write(p, tmp)?;
+            self.dev.write(p, tmp).await?;
         }
         Ok(())
     }
 
-    fn set_len_inner(&mut self, ino: Ino, len: u64) -> Result<()> {
+    async fn set_len_inner(&mut self, ino: Ino, len: u64) -> Result<()> {
         self.writable()?;
-        self.maybe_commit()?;
-        let mut inode = self.file_inode(ino)?;
+        self.maybe_commit().await?;
+        let mut inode = self.file_inode(ino).await?;
         let bs = BLOCK_SIZE as u64;
         if len.div_ceil(bs) > u32::MAX as u64 {
             return Err(Error::TooLarge);
         }
         if len < inode.size() {
-            self.extent_truncate(ino, &mut inode, len.div_ceil(bs) as u32)?;
+            self.extent_truncate(ino, &mut inode, len.div_ceil(bs) as u32).await?;
             // The rest of the last block becomes zeros, as bytes past the end always are.
             let in_block = (len % bs) as usize;
             if in_block != 0 {
-                if let Mapping::Mapped(p, _) = self.extent_map(ino, &inode, (len / bs) as u32)? {
+                if let Mapping::Mapped(p, _) = self.extent_map(ino, &inode, (len / bs) as u32).await? {
                     let mut tmp = vec![0u8; BLOCK_SIZE];
-                    self.dev.read(p, &mut tmp)?;
+                    self.dev.read(p, &mut tmp).await?;
                     tmp[in_block..].fill(0);
-                    self.dev.write(p, &tmp)?;
+                    self.dev.write(p, &tmp).await?;
                 }
             }
         }
         inode.set_size(len);
         let now = self.now();
         inode.touch(now);
-        self.write_inode(ino, &mut inode)
+        self.write_inode(ino, &mut inode).await
     }
 }
 
 /// Reads inode `ino` through `cache` and checks its checksum (an all-zero inode, never used,
 /// passes).
-pub(crate) fn read_inode_raw<D: BlockDevice>(dev: &mut D, cache: &mut Cache, geo: &Geometry, seed: u32, ino: Ino) -> Result<Inode> {
+pub(crate) async fn read_inode_raw<D: BlockDevice>(dev: &mut D, cache: &mut Cache, geo: &Geometry, seed: u32, ino: Ino) -> Result<Inode> {
     if ino == 0 || ino > geo.total_inodes() {
         return Err(Error::Corrupt("inode number"));
     }
@@ -773,7 +813,7 @@ pub(crate) fn read_inode_raw<D: BlockDevice>(dev: &mut D, cache: &mut Cache, geo
     let index = (ino - 1) % geo.inodes_per_group;
     let block = geo.block_bitmap(g) + 2 + (index / INODES_PER_BLOCK) as u64;
     let at = (index % INODES_PER_BLOCK) as usize * INODE_SIZE;
-    let data = cache.get(dev, block)?;
+    let data = cache.get(dev, block).await?;
     let inode = Inode { raw: data[at..at + INODE_SIZE].try_into().unwrap() };
     if !inode.checksum_ok(seed, ino) && inode.raw.iter().any(|&b| b != 0) {
         return Err(Error::Corrupt("inode checksum"));

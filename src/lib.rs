@@ -12,6 +12,9 @@
 //! and then dropped from the log ([`Ext4::sync`]), so the log holds at most one transaction and
 //! needs no revoke records. [`Ext4::mount`] replays a committed one that a power loss left.
 //!
+//! Every operation that touches the device is `async` (see [`BlockDevice`]); any executor
+//! runs it, and none is needed beyond one.
+//!
 //! No dependencies; `no_std` with `alloc`.
 
 #![no_std]
@@ -50,14 +53,22 @@ pub struct IoError;
 /// Buffers are whole blocks. The device may keep writes in a cache until [`flush`]; it must
 /// not reorder a write before an earlier `flush`.
 ///
+/// The I/O methods are `async`: a driver that waits for DMA or an interrupt awaits it there,
+/// and the executor runs other tasks meanwhile. A driver that is blocking anyway simply does
+/// the work in the method body and never returns `Pending`.
+///
+/// The futures carry no `Send` bound, as fits a single-core executor (Embassy, RTIC); on a
+/// work-stealing runtime, run the file system on one thread (e.g. a `LocalSet`).
+///
 /// [`flush`]: BlockDevice::flush
+#[allow(async_fn_in_trait)]
 pub trait BlockDevice {
     /// Reads `buf.len() / BLOCK_SIZE` blocks starting at `block`.
-    fn read(&mut self, block: u64, buf: &mut [u8]) -> core::result::Result<(), IoError>;
+    async fn read(&mut self, block: u64, buf: &mut [u8]) -> core::result::Result<(), IoError>;
     /// Writes `data.len() / BLOCK_SIZE` blocks starting at `block`.
-    fn write(&mut self, block: u64, data: &[u8]) -> core::result::Result<(), IoError>;
+    async fn write(&mut self, block: u64, data: &[u8]) -> core::result::Result<(), IoError>;
     /// Returns once every earlier write is stored.
-    fn flush(&mut self) -> core::result::Result<(), IoError>;
+    async fn flush(&mut self) -> core::result::Result<(), IoError>;
     /// The partition's size in blocks.
     fn blocks(&self) -> u64;
     /// Seconds since 1970 for timestamps (0 when the device has no clock).

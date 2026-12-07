@@ -5,6 +5,8 @@ and writes files and directories with a jbd2 journal, so a power loss never leav
 system inconsistent.
 
 - `#![no_std]`, needs only `alloc`. No dependencies, no `unsafe`.
+- Async: every operation that touches the device is an `async fn`, so a DMA-driven driver
+  lets the executor (Embassy, RTIC, or any other) run other tasks while it waits.
 - Builds for bare-metal targets such as `thumbv7m-none-eabi`, `armv7a-none-eabihf` and
   `riscv32imc-unknown-none-elf` (no atomics needed).
 - Images it makes are ordinary ext4: Linux mounts them, and `e2fsck` finds them clean.
@@ -35,7 +37,8 @@ To pin a version, use `rev = "<commit>"` instead of `branch`.
 
 Implement `BlockDevice` for your partition: an SD card, eMMC, NOR/NAND behind an FTL, a USB
 drive, or a RAM disk. Blocks are always 4 KiB (`BLOCK_SIZE`), and block 0 is the start of the
-partition.
+partition. `read`, `write` and `flush` are `async fn`s: await your driver's transfers there.
+A blocking driver works too; it just does the work in the body and never awaits.
 
 ```rust
 use ext4_rs::{BLOCK_SIZE, BlockDevice, IoError};
@@ -47,20 +50,20 @@ struct SdPartition {
 }
 
 impl BlockDevice for SdPartition {
-    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+    async fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
         // buf.len() is a multiple of BLOCK_SIZE: read buf.len() / BLOCK_SIZE blocks.
         let sector = self.first_sector + block * (BLOCK_SIZE as u64 / 512);
-        sd_read(sector, buf).map_err(|_| IoError)
+        sd_read(sector, buf).await.map_err(|_| IoError)
     }
 
-    fn write(&mut self, block: u64, data: &[u8]) -> Result<(), IoError> {
+    async fn write(&mut self, block: u64, data: &[u8]) -> Result<(), IoError> {
         let sector = self.first_sector + block * (BLOCK_SIZE as u64 / 512);
-        sd_write(sector, data).map_err(|_| IoError)
+        sd_write(sector, data).await.map_err(|_| IoError)
     }
 
-    fn flush(&mut self) -> Result<(), IoError> {
+    async fn flush(&mut self) -> Result<(), IoError> {
         // Return only once every earlier write is stored (e.g. send CMD6 cache flush / SYNC).
-        sd_flush().map_err(|_| IoError)
+        sd_flush().await.map_err(|_| IoError)
     }
 
     fn blocks(&self) -> u64 {
@@ -85,8 +88,8 @@ The device may cache writes and reorder them, but **it must not move a write bef
 ```rust
 use ext4_rs::{Error, Ext4, FormatOptions, MountOptions, format};
 
-fn open() -> Result<Ext4<SdPartition>, Error> {
-    match Ext4::mount(SdPartition::new(), MountOptions::default()) {
+async fn open() -> Result<Ext4<SdPartition>, Error> {
+    match Ext4::mount(SdPartition::new(), MountOptions::default()).await {
         Err(Error::Unsupported("no ext4 superblock")) => {
             // Empty partition: format it, then mount.
             let mut dev = SdPartition::new();
@@ -94,8 +97,9 @@ fn open() -> Result<Ext4<SdPartition>, Error> {
                 uuid: random_uuid(), // two file systems should never share a UUID
                 label: *b"data\0\0\0\0\0\0\0\0\0\0\0\0",
                 ..FormatOptions::default()
-            })?;
-            Ext4::mount(dev, MountOptions::default())
+            })
+            .await?;
+            Ext4::mount(dev, MountOptions::default()).await
         }
         other => other,
     }
@@ -113,34 +117,36 @@ itself. `fs.mount_state()` returns `(was_unclean, replayed)` if you want to log 
 ```rust
 use ext4_rs::{Error, Kind};
 
-fn demo(fs: &mut Ext4<SdPartition>) -> Result<(), Error> {
-    fs.mkdir("/config")?;
+async fn demo(fs: &mut Ext4<SdPartition>) -> Result<(), Error> {
+    fs.mkdir("/config").await?;
 
     // Create a file and write to it. write_at returns the bytes written,
     // fewer than asked only when the device is full.
-    let ino = fs.create("/config/settings.txt")?;
-    fs.write_at(ino, 0, b"brightness=80\n")?;
-    fs.sync()?; // durable from here on
+    let ino = fs.create("/config/settings.txt").await?;
+    fs.write_at(ino, 0, b"brightness=80\n").await?;
+    fs.sync().await?; // durable from here on
 
     // Find it again by path and read it.
-    if let Some(ino) = fs.lookup("/config/settings.txt")? {
-        let meta = fs.metadata(ino)?;
+    if let Some(ino) = fs.lookup("/config/settings.txt").await? {
+        let meta = fs.metadata(ino).await?;
         let mut buf = alloc::vec![0u8; meta.size as usize];
-        let n = fs.read_at(ino, 0, &mut buf)?;
+        let n = fs.read_at(ino, 0, &mut buf).await?;
         assert_eq!(&buf[..n], b"brightness=80\n");
     }
 
     // List a directory ("." and ".." are left out). Return false to stop early.
-    let dir = fs.lookup("/config")?.ok_or(Error::NotFound)?;
+    // The callback is a plain closure: collect what you need and await afterwards.
+    let dir = fs.lookup("/config").await?.ok_or(Error::NotFound)?;
     fs.read_dir(dir, |entry| {
         let kind = if entry.kind == Kind::Dir { "dir " } else { "file" };
         log(kind, entry.name); // name is &[u8]
         true
-    })?;
+    })
+    .await?;
 
-    fs.set_len(ino, 0)?;            // truncate (or extend with a hole)
-    fs.remove("/config/settings.txt")?;
-    fs.remove("/config")?;          // directories must be empty
+    fs.set_len(ino, 0).await?;            // truncate (or extend with a hole)
+    fs.remove("/config/settings.txt").await?;
+    fs.remove("/config").await?;          // directories must be empty
     Ok(())
 }
 ```
@@ -156,25 +162,25 @@ Overwriting a file in place can leave it half-written after a power loss. Write 
 either the complete old file or the complete new one.
 
 ```rust
-fn save(fs: &mut Ext4<SdPartition>, path: &str, data: &[u8]) -> Result<(), Error> {
+async fn save(fs: &mut Ext4<SdPartition>, path: &str, data: &[u8]) -> Result<(), Error> {
     let tmp = "/config/.settings.tmp";
-    if fs.lookup(tmp)?.is_some() {
-        fs.remove(tmp)?; // left over from a cut-off save
+    if fs.lookup(tmp).await?.is_some() {
+        fs.remove(tmp).await?; // left over from a cut-off save
     }
-    let ino = fs.create(tmp)?;
-    if fs.write_at(ino, 0, data)? < data.len() {
-        fs.remove(tmp)?;
+    let ino = fs.create(tmp).await?;
+    if fs.write_at(ino, 0, data).await? < data.len() {
+        fs.remove(tmp).await?;
         return Err(Error::NoSpace);
     }
-    fs.rename(tmp, path)?; // replaces `path` atomically
-    fs.sync()
+    fs.rename(tmp, path).await?; // replaces `path` atomically
+    fs.sync().await
 }
 ```
 
 ### 5. Unmount
 
 ```rust
-let dev = fs.unmount()?; // commits, marks the file system clean, returns the device
+let dev = fs.unmount().await?; // commits, marks the file system clean, returns the device
 ```
 
 Without `unmount` (a power cut, a reset) nothing is lost that `sync` already made durable; the
@@ -183,27 +189,30 @@ next `mount` replays the journal.
 ## A complete example on a RAM disk
 
 This runs anywhere with `alloc`, and is a good way to try the API before wiring up real
-storage:
+storage. A RAM disk never waits, so a ten-line `block_on` is executor enough; on a device,
+spawn `run()` on your executor instead.
 
 ```rust
 extern crate alloc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
 use ext4_rs::{BLOCK_SIZE, BlockDevice, Ext4, FormatOptions, IoError, MountOptions, format};
 
 struct RamDisk(Vec<u8>);
 
 impl BlockDevice for RamDisk {
-    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+    async fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let at = block as usize * BLOCK_SIZE;
         buf.copy_from_slice(self.0.get(at..at + buf.len()).ok_or(IoError)?);
         Ok(())
     }
-    fn write(&mut self, block: u64, data: &[u8]) -> Result<(), IoError> {
+    async fn write(&mut self, block: u64, data: &[u8]) -> Result<(), IoError> {
         let at = block as usize * BLOCK_SIZE;
         self.0.get_mut(at..at + data.len()).ok_or(IoError)?.copy_from_slice(data);
         Ok(())
     }
-    fn flush(&mut self) -> Result<(), IoError> {
+    async fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
     fn blocks(&self) -> u64 {
@@ -211,28 +220,62 @@ impl BlockDevice for RamDisk {
     }
 }
 
-fn main() -> Result<(), ext4_rs::Error> {
+async fn run() -> Result<(), ext4_rs::Error> {
     let mut dev = RamDisk(alloc::vec![0; 64 << 20]); // 64 MiB
-    format(&mut dev, &FormatOptions { uuid: [7; 16], ..FormatOptions::default() })?;
+    format(&mut dev, &FormatOptions { uuid: [7; 16], ..FormatOptions::default() }).await?;
 
-    let mut fs = Ext4::mount(dev, MountOptions { cache_blocks: 64, commit_blocks: 64 })?;
-    fs.mkdir("/logs")?;
-    let ino = fs.create("/logs/boot.txt")?;
-    fs.write_at(ino, 0, b"hello, ext4\n")?;
+    let mut fs = Ext4::mount(dev, MountOptions { cache_blocks: 64, commit_blocks: 64 }).await?;
+    fs.mkdir("/logs").await?;
+    let ino = fs.create("/logs/boot.txt").await?;
+    fs.write_at(ino, 0, b"hello, ext4\n").await?;
 
     let mut buf = [0u8; 32];
-    let n = fs.read_at(ino, 0, &mut buf)?;
+    let n = fs.read_at(ino, 0, &mut buf).await?;
     assert_eq!(&buf[..n], b"hello, ext4\n");
 
-    let report = fs.check()?;
+    let report = fs.check().await?;
     assert!(report.problems.is_empty());
 
-    let dev = fs.unmount()?;
+    let dev = fs.unmount().await?;
     // The image in `dev.0` can be written to a file and mounted on Linux (`mount -o loop`).
     let _ = dev;
     Ok(())
 }
+
+/// Polls a future until it is ready: enough for a device that never waits.
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+fn main() -> Result<(), ext4_rs::Error> {
+    block_on(run())
+}
 ```
+
+## Async
+
+- **Any executor.** The crate has no runtime of its own and no dependencies; it only needs
+  the futures it returns to be polled. On Embassy, spawn a task that owns the `Ext4`.
+- **No `Send` bound.** The futures are not required to be `Send`, as fits single-core
+  executors. On a multi-threaded runtime, run the file system on one thread (e.g. Tokio's
+  `LocalSet`).
+- **One operation at a time.** Operations take `&mut self`, so they run one after another;
+  async lets other tasks run while one waits for the device, it does not overlap file system
+  operations. To share one `Ext4` between tasks, put it in an async mutex (e.g.
+  `embassy_sync::mutex::Mutex`).
+- **Future sizes.** A pending operation keeps its state in its future: about 1–3 KiB for
+  `create`, `rename`, `write_at` or `check` (measured on a 64-bit host; less on 32-bit
+  targets), plus your device's own futures. Give the task that awaits them enough room.
+- **Cancellation.** Dropping an operation's future part way leaves the running transaction
+  half-changed in memory; nothing reaches the device out of order, but do not keep using the
+  `Ext4` after cancelling a write: drop it (the next mount sees the last commit) instead.
+- `read_dir` takes a plain (synchronous) closure; collect the entries and await afterwards.
 
 ## Configuration
 
@@ -303,7 +346,7 @@ system read-only. The next mount must replay it.
 ### Checking a file system
 
 ```rust
-let report = fs.check()?; // commits pending changes first
+let report = fs.check().await?; // commits pending changes first
 if !report.problems.is_empty() {
     for p in &report.problems {
         log_error(p);
@@ -340,7 +383,7 @@ partition in RAM (1 bit per 4 KiB block, e.g. 450 KiB for 14 GiB).
   attributes. Files are created `0644`, directories `0755`, owned by root.
 - Linear directories: lookups in a directory are linear in its size. Keep directories to a
   few thousand entries.
-- `Ext4` is used through `&mut self`. To share it between tasks, wrap it in a mutex.
+- `Ext4` is used through `&mut self`. To share it between tasks, wrap it in an async mutex.
 - One mount at a time; nothing else may write to the partition while it is mounted.
 
 ## Tests
@@ -354,7 +397,8 @@ Windows they run in WSL through `wsl -d Debian`) and with `check()`. They cover 
 directories, deep extent trees, a full device, a power loss after every device write (also
 with writes reordered between flushes, replayed both by this crate and by `e2fsck -fy`, which
 must agree), a commit cut after the commit block, failed writes, damage `check()` must find,
-and interchange with images and files Linux's tools wrote. Set `EXT4_NO_E2FSPROGS=1` to skip
+and interchange with images and files Linux's tools wrote. Their RAM disk returns `Pending` once
+on every read, write and flush, so every operation really suspends and resumes. Set `EXT4_NO_E2FSPROGS=1` to skip
 the e2fsprogs parts.
 
 It has also been tested on real hardware (eMMC, 13.8 GiB partition): formatting and copying

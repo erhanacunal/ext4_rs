@@ -35,12 +35,12 @@ impl Default for FormatOptions {
 }
 
 /// Writes zeros over blocks `start..start + count`.
-fn zero<D: BlockDevice>(dev: &mut D, start: u64, count: u64, zeros: &[u8]) -> Result<()> {
+async fn zero<D: BlockDevice>(dev: &mut D, start: u64, count: u64, zeros: &[u8]) -> Result<()> {
     let per = (zeros.len() / BLOCK_SIZE) as u64;
     let mut b = start;
     while b < start + count {
         let n = per.min(start + count - b);
-        dev.write(b, &zeros[..n as usize * BLOCK_SIZE])?;
+        dev.write(b, &zeros[..n as usize * BLOCK_SIZE]).await?;
         b += n;
     }
     Ok(())
@@ -53,7 +53,7 @@ fn set_bits(map: &mut [u8], from: u32, to: u32) {
 }
 
 /// Formats `dev` (all of it, up to the last whole group that fits its metadata).
-pub fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Result<()> {
+pub async fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Result<()> {
     let ipg = options.inodes_per_group;
     if ipg == 0 || ipg % INODES_PER_BLOCK != 0 || ipg > BLOCKS_PER_GROUP {
         return Err(Error::Unsupported("inodes per group"));
@@ -188,9 +188,9 @@ pub fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Result<()
         d.set_checksum(seed, g);
         descs.push(d);
 
-        dev.write(bb, &bmap)?;
-        dev.write(bb + 1, &imap)?;
-        zero(dev, bb + 2, geo.itable_blocks as u64, &zeros)?;
+        dev.write(bb, &bmap).await?;
+        dev.write(bb + 1, &imap).await?;
+        zero(dev, bb + 2, geo.itable_blocks as u64, &zeros).await?;
     }
     sb.set_free_blocks(free_blocks_total);
     sb.set_free_inodes(total_inodes - FIRST_INO);
@@ -203,7 +203,7 @@ pub fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Result<()
         let at = (ino - 1) as usize * INODE_SIZE;
         iblock[at..at + INODE_SIZE].copy_from_slice(&inode.raw);
     }
-    dev.write(itable, &iblock)?;
+    dev.write(itable, &iblock).await?;
 
     // Directory blocks.
     let mut b = vec![0u8; BLOCK_SIZE];
@@ -219,14 +219,14 @@ pub fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Result<()
     b[32..32 + name.len()].copy_from_slice(name);
     let c = crate::crc32c::crc32c(root_seed, &b[..BLOCK_SIZE - 12]);
     set_le32(&mut b, BLOCK_SIZE - 4, c);
-    dev.write(root_block, &b)?;
+    dev.write(root_block, &b).await?;
     b.fill(0);
     dir::init_block(&mut b, LOST_FOUND_INO, ROOT_INO, Inode::seed(seed, LOST_FOUND_INO, 0));
-    dev.write(lost_found_block, &b)?;
+    dev.write(lost_found_block, &b).await?;
 
     // The journal: zeroed, then its superblock.
-    zero(dev, journal_start, journal_blocks as u64, &zeros)?;
-    dev.write(journal_start, &journal::new_superblock(journal_blocks, &options.uuid))?;
+    zero(dev, journal_start, journal_blocks as u64, &zeros).await?;
+    dev.write(journal_start, &journal::new_superblock(journal_blocks, &options.uuid)).await?;
 
     // Superblock and descriptor copies: the primary last.
     let mut gdt = vec![0u8; geo.gdt_blocks as usize * BLOCK_SIZE];
@@ -241,9 +241,9 @@ pub fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Result<()
         b.fill(0);
         let at = if g == 0 { SB_OFFSET } else { 0 };
         b[at..at + SB_SIZE].copy_from_slice(&copy.raw);
-        dev.write(start, &b)?;
-        dev.write(start + 1, &gdt)?;
+        dev.write(start, &b).await?;
+        dev.write(start + 1, &gdt).await?;
     }
-    dev.flush()?;
+    dev.flush().await?;
     Ok(())
 }

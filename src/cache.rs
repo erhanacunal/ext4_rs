@@ -43,12 +43,12 @@ impl Cache {
         }
     }
 
-    fn slot<D: BlockDevice>(&mut self, dev: &mut D, nr: u64) -> Result<&mut Slot> {
+    async fn slot<D: BlockDevice>(&mut self, dev: &mut D, nr: u64) -> Result<&mut Slot> {
         self.tick += 1;
         if !self.map.contains_key(&nr) {
             self.make_room();
             let mut data = vec![0u8; BLOCK_SIZE].into_boxed_slice();
-            dev.read(nr, &mut data)?;
+            dev.read(nr, &mut data).await?;
             self.map.insert(nr, Slot { data, dirty: false, used: 0 });
         }
         let slot = self.map.get_mut(&nr).unwrap();
@@ -57,14 +57,14 @@ impl Cache {
     }
 
     /// Block `nr`, read from the device if not here.
-    pub fn get<D: BlockDevice>(&mut self, dev: &mut D, nr: u64) -> Result<&[u8]> {
-        Ok(&self.slot(dev, nr)?.data)
+    pub async fn get<D: BlockDevice>(&mut self, dev: &mut D, nr: u64) -> Result<&[u8]> {
+        Ok(&self.slot(dev, nr).await?.data)
     }
 
     /// Block `nr` to change: dirty from now on.
-    pub fn get_mut<D: BlockDevice>(&mut self, dev: &mut D, nr: u64) -> Result<&mut [u8]> {
+    pub async fn get_mut<D: BlockDevice>(&mut self, dev: &mut D, nr: u64) -> Result<&mut [u8]> {
         self.changes += 1;
-        let slot = self.slot(dev, nr)?;
+        let slot = self.slot(dev, nr).await?;
         if !slot.dirty {
             slot.dirty = true;
             self.dirty += 1;

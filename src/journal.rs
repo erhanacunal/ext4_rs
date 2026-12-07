@@ -100,7 +100,7 @@ pub struct Journal {
 
 impl Journal {
     /// Reads the journal superblock through the journal inode.
-    pub fn open<D: BlockDevice>(dev: &mut D, inode: &Inode, fs_uuid: &[u8; 16]) -> Result<Self> {
+    pub async fn open<D: BlockDevice>(dev: &mut D, inode: &Inode, fs_uuid: &[u8; 16]) -> Result<Self> {
         let extents = root_extents(inode)?;
         let blocks: u64 = extents.iter().map(|e| e.2 as u64).sum();
         if blocks < 1024 || inode.size() != blocks * BLOCK_SIZE as u64 {
@@ -108,7 +108,7 @@ impl Journal {
         }
         let mut journal = Self { extents, maxlen: 0, first: 0, sequence: 0, sb: vec![0; BLOCK_SIZE], seed: 0 };
         let mut sb = vec![0u8; BLOCK_SIZE];
-        dev.read(journal.pblk(0)?, &mut sb)?;
+        dev.read(journal.pblk(0)?, &mut sb).await?;
         if be32(&sb, 0) != MAGIC || be32(&sb, 4) != SUPERBLOCK_V2 {
             return Err(Error::Corrupt("journal superblock"));
         }
@@ -170,7 +170,7 @@ impl Journal {
     }
 
     /// Writes `data` (whole blocks) at log blocks `lblk..`, split where the journal file is.
-    fn write_log<D: BlockDevice>(&self, dev: &mut D, lblk: u32, data: &[u8]) -> Result<()> {
+    async fn write_log<D: BlockDevice>(&self, dev: &mut D, lblk: u32, data: &[u8]) -> Result<()> {
         let mut done = 0;
         let mut l = lblk;
         while done < data.len() {
@@ -180,24 +180,24 @@ impl Journal {
             while done + n * BLOCK_SIZE < data.len() && self.pblk(l + n as u32)? == p + n as u64 {
                 n += 1;
             }
-            dev.write(p, &data[done..done + n * BLOCK_SIZE])?;
+            dev.write(p, &data[done..done + n * BLOCK_SIZE]).await?;
             done += n * BLOCK_SIZE;
             l += n as u32;
         }
         Ok(())
     }
 
-    fn write_superblock<D: BlockDevice>(&mut self, dev: &mut D, start: u32) -> Result<()> {
+    async fn write_superblock<D: BlockDevice>(&mut self, dev: &mut D, start: u32) -> Result<()> {
         set_be32(&mut self.sb, jsb::SEQUENCE, self.sequence);
         set_be32(&mut self.sb, jsb::START, start);
         seal_superblock(&mut self.sb);
-        dev.write(self.pblk(0)?, &self.sb)?;
+        dev.write(self.pblk(0)?, &self.sb).await?;
         Ok(())
     }
 
     /// Steps 1–3 of a commit: the transaction is in the log and committed.
-    pub fn log<D: BlockDevice>(&mut self, dev: &mut D, blocks: &[(u64, &[u8])], now: u32) -> Result<()> {
-        dev.flush()?;
+    pub async fn log<D: BlockDevice>(&mut self, dev: &mut D, blocks: &[(u64, &[u8])], now: u32) -> Result<()> {
+        dev.flush().await?;
         let tid = self.sequence;
         let mut lblk = self.first;
         for chunk in blocks.chunks(TAGS_PER_DESCRIPTOR) {
@@ -235,33 +235,33 @@ impl Journal {
             }
             let c = crc32c(self.seed, desc);
             set_be32(desc, BLOCK_SIZE - 4, c);
-            self.write_log(dev, lblk, &buf)?;
+            self.write_log(dev, lblk, &buf).await?;
             lblk += 1 + chunk.len() as u32;
         }
-        dev.flush()?;
+        dev.flush().await?;
 
         let mut commit = vec![0u8; BLOCK_SIZE];
         header(&mut commit, COMMIT, tid);
         set_be64(&mut commit, 0x30, now as u64);
         let c = crc32c(self.seed, &commit);
         set_be32(&mut commit, 0x10, c);
-        self.write_log(dev, lblk, &commit)?;
-        self.write_superblock(dev, self.first)?;
-        dev.flush()?;
+        self.write_log(dev, lblk, &commit).await?;
+        self.write_superblock(dev, self.first).await?;
+        dev.flush().await?;
         Ok(())
     }
 
     /// Step 5: the transaction is home; the log is empty.
-    pub fn empty<D: BlockDevice>(&mut self, dev: &mut D) -> Result<()> {
+    pub async fn empty<D: BlockDevice>(&mut self, dev: &mut D) -> Result<()> {
         self.sequence = self.sequence.wrapping_add(1);
-        self.write_superblock(dev, 0)?;
-        dev.flush()?;
+        self.write_superblock(dev, 0).await?;
+        dev.flush().await?;
         Ok(())
     }
 
     /// Replays the committed transactions in the log, then empties it. Returns whether
     /// anything was written.
-    pub fn replay<D: BlockDevice>(&mut self, dev: &mut D) -> Result<bool> {
+    pub async fn replay<D: BlockDevice>(&mut self, dev: &mut D) -> Result<bool> {
         let start = be32(&self.sb, jsb::START);
         if start == 0 {
             return Ok(false);
@@ -282,7 +282,7 @@ impl Journal {
             if walked > log_len {
                 break;
             }
-            dev.read(self.pblk(pos)?, &mut block)?;
+            dev.read(self.pblk(pos)?, &mut block).await?;
             walked += 1;
             if be32(&block, 0) != MAGIC || be32(&block, 8) != seq {
                 break;
@@ -323,7 +323,7 @@ impl Journal {
                         break;
                     }
                     for &(nr, log, flags, csum) in &pending {
-                        dev.read(self.pblk(log)?, &mut block)?;
+                        dev.read(self.pblk(log)?, &mut block).await?;
                         if crc32c(crc32c(self.seed, &seq.to_be_bytes()), &block) != csum {
                             // As Linux: a block that does not match is skipped.
                             continue;
@@ -331,7 +331,7 @@ impl Journal {
                         if flags & FLAG_ESCAPE != 0 {
                             set_be32(&mut block, 0, MAGIC);
                         }
-                        dev.write(nr, &block)?;
+                        dev.write(nr, &block).await?;
                         applied = true;
                     }
                     pending.clear();
@@ -342,19 +342,22 @@ impl Journal {
                 _ => break,
             }
         }
-        dev.flush()?;
+        dev.flush().await?;
         self.sequence = seq;
-        self.write_superblock(dev, 0)?;
-        dev.flush()?;
+        self.write_superblock(dev, 0).await?;
+        dev.flush().await?;
         Ok(applied)
     }
 }
 
 impl<D: BlockDevice> Ext4<D> {
     /// Commits the running transaction (see the module) and flushes the device.
-    pub(crate) fn commit(&mut self) -> Result<()> {
+    /// Inside a change (from [`Self::maybe_commit`]) the change stays busy afterwards.
+    pub(crate) async fn commit(&mut self) -> Result<()> {
         self.writable()?;
-        let result = self.commit_inner();
+        let outer = core::mem::replace(&mut self.busy, true);
+        let result = self.commit_inner().await;
+        self.busy = outer;
         if result.is_err() {
             self.failed = true;
             self.cache.discard_dirty();
@@ -365,33 +368,38 @@ impl<D: BlockDevice> Ext4<D> {
     /// For power-loss tests: commits the running transaction to the log only, as a power cut
     /// right after the commit block would leave it, and makes the file system read-only. The
     /// next mount must replay it.
-    pub fn commit_to_log_only(&mut self) -> Result<()> {
+    pub async fn commit_to_log_only(&mut self) -> Result<()> {
+        self.recover_cancelled();
         self.writable()?;
-        let result = (|| {
-            self.stage_counters()?;
-            let now = self.now();
-            let blocks: Vec<(u64, &[u8])> = self.cache.dirty_blocks().collect();
-            if blocks.is_empty() {
-                return Ok(());
-            }
-            self.journal.log(&mut self.dev, &blocks, now)
-        })();
+        self.busy = true;
+        let result = self.log_only_inner().await;
+        self.busy = false;
         self.failed = true;
         self.cache.discard_dirty();
         result
     }
 
-    fn commit_inner(&mut self) -> Result<()> {
-        self.stage_counters()?;
+    async fn log_only_inner(&mut self) -> Result<()> {
+        self.stage_counters().await?;
+        let now = self.now();
+        let blocks: Vec<(u64, &[u8])> = self.cache.dirty_blocks().collect();
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.journal.log(&mut self.dev, &blocks, now).await
+    }
+
+    async fn commit_inner(&mut self) -> Result<()> {
+        self.stage_counters().await?;
         if self.cache.dirty_count() == 0 {
-            self.dev.flush()?;
+            self.dev.flush().await?;
             self.freed.clear();
             self.committed_at = self.cache.changes;
             return Ok(());
         }
         let now = self.now();
         let blocks: Vec<(u64, &[u8])> = self.cache.dirty_blocks().collect();
-        self.journal.log(&mut self.dev, &blocks, now)?;
+        self.journal.log(&mut self.dev, &blocks, now).await?;
         // Home, in runs of consecutive blocks.
         let mut i = 0;
         let mut run = Vec::new();
@@ -404,12 +412,12 @@ impl<D: BlockDevice> Ext4<D> {
                 run.extend_from_slice(blocks[j].1);
                 j += 1;
             }
-            self.dev.write(start, &run)?;
+            self.dev.write(start, &run).await?;
             i = j;
         }
-        self.dev.flush()?;
+        self.dev.flush().await?;
         drop(blocks);
-        self.journal.empty(&mut self.dev)?;
+        self.journal.empty(&mut self.dev).await?;
         self.cache.mark_clean();
         self.freed.clear();
         self.committed_at = self.cache.changes;
