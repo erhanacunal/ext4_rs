@@ -28,11 +28,15 @@ async fn snapshot(fs: &mut Ext4<MemDisk>) -> State {
                     out.insert(p.clone() + "/", Vec::new());
                     Box::pin(walk(fs, ino, &p, out)).await;
                 }
+                Kind::Symlink => {
+                    let links = fs.metadata(ino).await.unwrap().links;
+                    out.insert(format!("{} ({} links) ->", p, links), fs.read_link(ino).await.unwrap());
+                }
                 _ => {
-                    let size = fs.metadata(ino).await.unwrap().size as usize;
-                    let mut data = vec![0u8; size];
+                    let meta = fs.metadata(ino).await.unwrap();
+                    let mut data = vec![0u8; meta.size as usize];
                     fs.read_at(ino, 0, &mut data).await.unwrap();
-                    out.insert(p, data);
+                    out.insert(if meta.links == 1 { p } else { format!("{} ({} links)", p, meta.links) }, data);
                 }
             }
         }
@@ -73,12 +77,28 @@ async fn step(fs: &mut Ext4<MemDisk>, i: usize) {
                 fs.create(&format!("/data/sub/empty-{}", k)).await.unwrap();
             }
         }
+        3 => {
+            fs.hard_link("/big", "/data/big2").await.unwrap();
+            fs.hard_link("/data/f4", "/f4").await.unwrap();
+            fs.symlink("../big", "/data/short").await.unwrap();
+            fs.symlink(&"long/".repeat(500), "/data/long").await.unwrap();
+            fs.symlink(&"other/".repeat(20), "/long2").await.unwrap();
+        }
+        4 => {
+            // Each way a link goes: a name of several, the last one, a replaced one.
+            fs.remove("/big").await.unwrap();
+            fs.remove("/data/f4").await.unwrap();
+            fs.remove("/f4").await.unwrap();
+            fs.remove("/data/long").await.unwrap();
+            fs.rename("/data/short", "/long2").await.unwrap();
+            fs.symlink(&"again/".repeat(100), "/data/long").await.unwrap();
+        }
         _ => unreachable!(),
     }
     fs.sync().await.unwrap();
 }
 
-const STEPS: usize = 3;
+const STEPS: usize = 5;
 
 #[test]
 fn power_loss_anywhere() {
@@ -244,11 +264,14 @@ fn cancelled_change_never_commits() {
             let mut fs = Ext4::mount(synced.clone(), MountOptions::default()).await.unwrap();
             let done = {
                 // Changes the transaction in several places: a new directory, a file in it,
-                // data, and a rename over an existing file.
+                // data, links, and a rename over an existing file.
                 let mut op = Box::pin(async {
                     fs.mkdir("/new").await?;
                     let ino = fs.create("/new/g").await?;
                     fs.write_at(ino, 0, &pattern(2, 50_000)).await?;
+                    fs.symlink(&"long/".repeat(50), "/new/long").await?;
+                    fs.symlink("g", "/new/short").await?;
+                    fs.hard_link("/kept/f", "/new/f").await?;
                     fs.rename("/new/g", "/kept/f").await
                 });
                 (0..polls).any(|_| matches!(op.as_mut().poll(&mut cx), Poll::Ready(_)))

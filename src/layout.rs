@@ -16,6 +16,8 @@ pub const INODES_PER_BLOCK: u32 = (BLOCK_SIZE / INODE_SIZE) as u32;
 pub const FIRST_INO: u32 = 11;
 pub const JOURNAL_INO: u32 = 8;
 pub const LOST_FOUND_INO: u32 = 11;
+/// The most links an inode may have (Linux's `EXT4_LINK_MAX`).
+pub const LINK_MAX: u16 = 65000;
 /// Byte offset of the primary superblock in block 0.
 pub const SB_OFFSET: usize = 1024;
 pub const SB_SIZE: usize = 1024;

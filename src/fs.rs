@@ -1,13 +1,14 @@
 //! The mounted file system and its operations.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::cache::Cache;
-use crate::dir::{self, FT_DIR, FT_REG};
+use crate::dir::{self, FT_DIR, FT_REG, FT_SYMLINK};
 use crate::extent::Mapping;
-use crate::inode::{INDEX_FL, Inode, S_IFDIR, S_IFREG};
+use crate::inode::{I_BLOCK, INDEX_FL, Inode, S_IFDIR, S_IFLNK, S_IFREG};
 use crate::journal::Journal;
 use crate::layout::*;
 use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result};
@@ -20,6 +21,8 @@ pub type Ino = u32;
 pub enum Kind {
     File,
     Dir,
+    /// A symbolic link (see [`Ext4::read_link`]).
+    Symlink,
     /// Anything else (this crate makes none).
     Other,
 }
@@ -27,7 +30,10 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metadata {
     pub kind: Kind,
+    /// Bytes in a file; of a symbolic link, the length of its target.
     pub size: u64,
+    /// Names a file has (hard links); a directory has 2 and one for each subdirectory.
+    pub links: u32,
     /// Seconds since 1970.
     pub mtime: u32,
 }
@@ -65,6 +71,9 @@ impl Default for MountOptions {
 /// Data blocks one step of [`Ext4::write_at`] allocates or writes (a transaction may commit
 /// between steps).
 const WRITE_STEP: u32 = 1024;
+
+/// Symbolic links one path may lead through (Linux's `MAXSYMLINKS`).
+const MAX_FOLLOW: usize = 40;
 
 pub struct Ext4<D: BlockDevice> {
     pub(crate) dev: D,
@@ -321,7 +330,38 @@ impl<D: BlockDevice> Ext4<D> {
         self.end_change(before, result)
     }
 
-    /// Deletes a file or an empty directory.
+    /// Gives the file `existing` a second name, `new` ([`Error::Exists`] when it is taken).
+    /// Both names are equal afterwards; the file goes when its last name is removed. A
+    /// directory cannot have one ([`Error::IsDir`]); a symbolic link is linked itself, not
+    /// followed.
+    pub async fn hard_link(&mut self, existing: &str, new: &str) -> Result<()> {
+        let before = self.begin_change()?;
+        let result = self.hard_link_inner(existing, new).await;
+        self.end_change(before, result)
+    }
+
+    /// Creates the symbolic link `path` to `target`, which need not exist: an absolute path, or
+    /// one relative to the link's directory, where `.` and `..` may be used. 1 to 4095 bytes
+    /// ([`Error::BadTarget`]); up to 59 are kept in the inode and take no block.
+    pub async fn symlink(&mut self, target: &str, path: &str) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.symlink_inner(target.as_bytes(), path).await;
+        self.end_change(before, result)
+    }
+
+    /// The target of the symbolic link `ino` (from [`Self::lookup_no_follow`]), as it was given.
+    /// Bytes: Linux does not require UTF-8.
+    pub async fn read_link(&mut self, ino: Ino) -> Result<Vec<u8>> {
+        self.recover_cancelled();
+        let inode = self.read_inode(ino).await?;
+        if !inode.is_symlink() {
+            return Err(Error::Unsupported("not a symbolic link"));
+        }
+        self.symlink_target(ino, &inode).await
+    }
+
+    /// Deletes a file, a symbolic link (not what it points at) or an empty directory. A file
+    /// with other hard links only loses this name.
     pub async fn remove(&mut self, path: &str) -> Result<()> {
         let before = self.begin_change()?;
         let result = self.remove_inner(path).await;
@@ -330,7 +370,8 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Renames `from` to `to`, replacing a file (or an empty directory, when `from` is one)
     /// that `to` names. One transaction: after a crash either name holds it, never both or
-    /// none.
+    /// none. Symbolic links are renamed and replaced themselves, not followed. When both names
+    /// are hard links to one file nothing changes and both stay, as POSIX has it.
     pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         let before = self.begin_change()?;
         let result = self.rename_inner(from, to).await;
@@ -387,18 +428,86 @@ impl<D: BlockDevice> Ext4<D> {
 
     // ---- paths ----
 
-    /// The inode `path` names, which must exist.
-    async fn resolve(&mut self, path: &str) -> Result<Ino> {
+    /// The inode `path` names, from the root, through symbolic links (the last component too
+    /// only if `follow_last`). `Ok(None)` when only the last component is missing. Takes `.`
+    /// and `..`, which link targets may hold; callers refuse them in paths they are given.
+    async fn walk(&mut self, path: &[u8], follow_last: bool) -> Result<Option<Ino>> {
         let mut ino = ROOT_INO;
-        for name in components(path) {
-            check_name(name)?;
+        let mut followed = 0;
+        // What is left to walk is `rest[at..]`.
+        let mut rest = Cow::Borrowed(path);
+        let mut at = 0;
+        loop {
+            while rest.get(at) == Some(&b'/') {
+                at += 1;
+            }
+            if at == rest.len() {
+                return Ok(Some(ino));
+            }
+            let end = rest[at..].iter().position(|&b| b == b'/').map_or(rest.len(), |n| at + n);
+            let last = rest[end..].iter().all(|&b| b == b'/');
             let inode = self.read_inode(ino).await?;
             if !inode.is_dir() {
                 return Err(Error::NotDir);
             }
-            ino = self.dir_lookup(ino, &inode, name).await?.ok_or(Error::NotFound)?.0;
+            if inode.flags() & INDEX_FL != 0 {
+                return Err(Error::Unsupported("hashed directory"));
+            }
+            let name = &rest[at..end];
+            if name.len() > 255 {
+                return Err(Error::BadName);
+            }
+            let Some((child, ft)) = self.dir_lookup(ino, &inode, name).await? else {
+                return if last { Ok(None) } else { Err(Error::NotFound) };
+            };
+            at = end;
+            if ft != FT_SYMLINK || last && !follow_last {
+                ino = child;
+                continue;
+            }
+            followed += 1;
+            if followed > MAX_FOLLOW {
+                return Err(Error::LinkLoop);
+            }
+            let link = self.read_inode(child).await?;
+            let mut target = self.symlink_target(child, &link).await?;
+            // A relative target goes on from the link's directory, which `ino` still is.
+            if target[0] == b'/' {
+                ino = ROOT_INO;
+            }
+            target.extend_from_slice(&rest[end..]);
+            rest = Cow::Owned(target);
+            at = 0;
         }
-        Ok(ino)
+    }
+
+    /// The target of a symbolic link, checked.
+    pub(crate) async fn symlink_target(&mut self, ino: Ino, inode: &Inode) -> Result<Vec<u8>> {
+        if !inode.is_symlink() {
+            return Err(Error::Corrupt("entry of a symbolic link, inode of something else"));
+        }
+        let size = inode.size();
+        let fast = inode.is_fast_symlink();
+        // Both kinds leave room for the NUL Linux ends them with.
+        if size == 0 || size >= if fast { I_BLOCK.len() } else { BLOCK_SIZE } as u64 {
+            return Err(Error::Corrupt("symbolic link size"));
+        }
+        let size = size as usize;
+        let target = if fast {
+            inode.i_block()[..size].to_vec()
+        } else {
+            let Mapping::Mapped(p, _) = self.extent_map(ino, inode, 0).await? else {
+                return Err(Error::Corrupt("symbolic link without its block"));
+            };
+            let mut block = vec![0u8; BLOCK_SIZE];
+            self.dev.read(p, &mut block).await?;
+            block.truncate(size);
+            block
+        };
+        if target.contains(&0) {
+            return Err(Error::Corrupt("symbolic link target"));
+        }
+        Ok(target)
     }
 
     /// `path`'s parent directory (which must exist) and last component.
@@ -410,7 +519,10 @@ impl<D: BlockDevice> Ext4<D> {
         };
         let name = name.as_bytes();
         check_name(name)?;
-        let ino = self.resolve(parent).await?;
+        for name in components(parent) {
+            check_name(name)?;
+        }
+        let ino = self.walk(parent.as_bytes(), true).await?.ok_or(Error::NotFound)?;
         let inode = self.read_inode(ino).await?;
         if !inode.is_dir() {
             return Err(Error::NotDir);
@@ -422,14 +534,24 @@ impl<D: BlockDevice> Ext4<D> {
     }
 
     /// The inode at `path`; `Ok(None)` when its last component does not exist (a missing
-    /// directory on the way is [`Error::NotFound`]).
+    /// directory on the way is [`Error::NotFound`]). Follows symbolic links: for one that
+    /// points nowhere the same holds of its target.
     pub async fn lookup(&mut self, path: &str) -> Result<Option<Ino>> {
+        self.lookup_inner(path, true).await
+    }
+
+    /// [`Self::lookup`], but a symbolic link as the last component is not followed: this
+    /// returns the link's own inode, for [`Self::read_link`] and [`Self::metadata`].
+    pub async fn lookup_no_follow(&mut self, path: &str) -> Result<Option<Ino>> {
+        self.lookup_inner(path, false).await
+    }
+
+    async fn lookup_inner(&mut self, path: &str, follow: bool) -> Result<Option<Ino>> {
         self.recover_cancelled();
-        if components(path).next().is_none() {
-            return Ok(Some(ROOT_INO));
+        for name in components(path) {
+            check_name(name)?;
         }
-        let (dir, inode, name) = self.resolve_parent(path).await?;
-        Ok(self.dir_lookup(dir, &inode, name).await?.map(|(ino, _)| ino))
+        self.walk(path.as_bytes(), follow).await
     }
 
     pub async fn metadata(&mut self, ino: Ino) -> Result<Metadata> {
@@ -439,10 +561,12 @@ impl<D: BlockDevice> Ext4<D> {
             Kind::Dir
         } else if inode.is_file() {
             Kind::File
+        } else if inode.is_symlink() {
+            Kind::Symlink
         } else {
             Kind::Other
         };
-        Ok(Metadata { kind, size: inode.size(), mtime: inode.mtime() })
+        Ok(Metadata { kind, size: inode.size(), links: inode.links() as u32, mtime: inode.mtime() })
     }
 
     /// Calls `f` for each entry of the directory `ino` (`.` and `..` left out) until it
@@ -460,6 +584,7 @@ impl<D: BlockDevice> Ext4<D> {
             let kind = match ft {
                 FT_REG => Kind::File,
                 FT_DIR => Kind::Dir,
+                FT_SYMLINK => Kind::Symlink,
                 _ => Kind::Other,
             };
             f(&DirEntry { name, ino, kind })
@@ -493,7 +618,7 @@ impl<D: BlockDevice> Ext4<D> {
         if self.dir_lookup(dir, &dir_inode, name).await?.is_some() {
             return Err(Error::Exists);
         }
-        if dir_inode.links() >= 65000 {
+        if dir_inode.links() >= LINK_MAX {
             return Err(Error::NoSpace);
         }
         let ino = self.alloc_inode(true, self.group_of_ino(dir)).await?;
@@ -522,9 +647,94 @@ impl<D: BlockDevice> Ext4<D> {
         Ok(ino)
     }
 
+    async fn hard_link_inner(&mut self, existing: &str, new: &str) -> Result<()> {
+        self.writable()?;
+        self.maybe_commit().await?;
+        let (from_dir, from_dir_inode, from_name) = self.resolve_parent(existing).await?;
+        let (ino, ft) = self.dir_lookup(from_dir, &from_dir_inode, from_name).await?.ok_or(Error::NotFound)?;
+        let mut inode = self.read_inode(ino).await?;
+        if inode.is_dir() {
+            return Err(Error::IsDir);
+        }
+        let (dir, mut dir_inode, name) = self.resolve_parent(new).await?;
+        if self.dir_lookup(dir, &dir_inode, name).await?.is_some() {
+            return Err(Error::Exists);
+        }
+        if inode.links() >= LINK_MAX {
+            return Err(Error::TooManyLinks);
+        }
+        let now = self.now();
+        self.dir_add(dir, &mut dir_inode, name, ino, ft).await?;
+        dir_inode.touch(now);
+        self.write_inode(dir, &mut dir_inode).await?;
+        inode.set_links(inode.links() + 1);
+        inode.touch_ctime(now);
+        self.write_inode(ino, &mut inode).await
+    }
+
+    async fn symlink_inner(&mut self, target: &[u8], path: &str) -> Result<Ino> {
+        self.writable()?;
+        if target.is_empty() || target.len() >= BLOCK_SIZE || target.contains(&0) {
+            return Err(Error::BadTarget);
+        }
+        self.maybe_commit().await?;
+        let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
+        if self.dir_lookup(dir, &dir_inode, name).await?.is_some() {
+            return Err(Error::Exists);
+        }
+        if self.sb.free_inodes() == 0 {
+            return Err(Error::NoSpace);
+        }
+        // A long target takes a block, allocated before anything changes: a full device then
+        // fails this call only.
+        let block = if target.len() >= I_BLOCK.len() {
+            let g = self.group_of_ino(dir);
+            let goal = self.geo.group_start(g) + self.geo.overhead(g) as u64;
+            Some(self.alloc_blocks(goal, 1).await?.0)
+        } else {
+            None
+        };
+        let ino = self.alloc_inode(false, self.group_of_ino(dir)).await?;
+        let now = self.now();
+        let generation = self.next_generation();
+        let mut inode = match block {
+            None => Inode::new_fast_symlink(target, now, generation),
+            Some(p) => {
+                // File data, as Linux has it: on the device before the transaction commits,
+                // not in the journal.
+                let mut data = vec![0u8; BLOCK_SIZE];
+                data[..target.len()].copy_from_slice(target);
+                self.dev.write(p, &data).await?;
+                let mut inode = Inode::new(S_IFLNK | 0o777, now, generation);
+                self.extent_insert(ino, &mut inode, 0, p, 1).await?;
+                inode.add_blocks(1);
+                inode.set_size(target.len() as u64);
+                inode
+            }
+        };
+        self.write_inode(ino, &mut inode).await?;
+        self.dir_add(dir, &mut dir_inode, name, ino, FT_SYMLINK).await?;
+        dir_inode.touch(now);
+        self.write_inode(dir, &mut dir_inode).await?;
+        Ok(ino)
+    }
+
+    /// One name of `ino` is gone: frees the inode if it was the last.
+    async fn drop_link(&mut self, ino: Ino, mut inode: Inode) -> Result<()> {
+        if inode.is_dir() || inode.links() <= 1 {
+            return self.release(ino, inode).await;
+        }
+        inode.set_links(inode.links() - 1);
+        let now = self.now();
+        inode.touch_ctime(now);
+        self.write_inode(ino, &mut inode).await
+    }
+
     /// Frees an inode and everything it holds (its last link is gone).
     async fn release(&mut self, ino: Ino, mut inode: Inode) -> Result<()> {
-        self.extent_truncate(ino, &mut inode, 0).await?;
+        if inode.maps_blocks() {
+            self.extent_truncate(ino, &mut inode, 0).await?;
+        }
         let dir = inode.is_dir();
         let now = self.now();
         inode.set_links(0);
@@ -550,7 +760,7 @@ impl<D: BlockDevice> Ext4<D> {
         }
         dir_inode.touch(now);
         self.write_inode(dir, &mut dir_inode).await?;
-        self.release(ino, inode).await
+        self.drop_link(ino, inode).await
     }
 
     async fn rename_inner(&mut self, from: &str, to: &str) -> Result<()> {
@@ -577,6 +787,9 @@ impl<D: BlockDevice> Ext4<D> {
         }
         let replaced = self.dir_lookup(to_dir, &to_dir_inode, to_name).await?;
         if let Some((old, _)) = replaced {
+            if old == ino {
+                return Ok(());
+            }
             let old_inode = self.read_inode(old).await?;
             match (moving_dir, old_inode.is_dir()) {
                 (false, true) => return Err(Error::IsDir),
@@ -595,7 +808,7 @@ impl<D: BlockDevice> Ext4<D> {
             if old_inode.is_dir() {
                 to_dir_inode.set_links(to_dir_inode.links() - 1);
             }
-            self.release(old, old_inode).await?;
+            self.drop_link(old, old_inode).await?;
         } else {
             self.dir_add(to_dir, &mut to_dir_inode, to_name, ino, ft).await?;
         }

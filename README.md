@@ -1,7 +1,7 @@
 # ext4_rs
 
 A small, journaled ext4 for `no_std` firmware. It formats a partition, mounts it, and reads
-and writes files and directories with a jbd2 journal, so a power loss never leaves the file
+and writes files, directories and links with a jbd2 journal, so a power loss never leaves the file
 system inconsistent.
 
 - `#![no_std]`, needs only `alloc`. No dependencies, no `unsafe`.
@@ -177,7 +177,32 @@ async fn save(fs: &mut Ext4<SdPartition>, path: &str, data: &[u8]) -> Result<(),
 }
 ```
 
-### 5. Unmount
+### 5. Links
+
+```rust
+// A second name for a file. The file goes when its last name is removed.
+fs.hard_link("/config/settings.txt", "/settings").await?;
+
+// A symbolic link; the target is relative to the link's directory, or absolute.
+fs.symlink("config/settings.txt", "/current").await?;
+
+let file = fs.lookup("/current").await?;                       // follows the link
+if let Some(link) = fs.lookup_no_follow("/current").await? {   // the link itself
+    let target = fs.read_link(link).await?;                    // b"config/settings.txt"
+}
+```
+
+- Symbolic links on the way of a path are always followed. As the last component, `lookup`
+  follows one; `remove`, `rename`, `hard_link` and `lookup_no_follow` act on the link itself,
+  and `create`, `mkdir` and `symlink` find the name taken (`Error::Exists`).
+- To write through a link, `lookup` it and use the inode. `rename` onto a link (as in `save`
+  above) replaces the link, not the file it points at.
+- A target is 1-4095 bytes and need not exist. It may hold `.` and `..`, which paths passed to
+  this crate may not. Up to 59 bytes are kept in the inode; a longer one takes a block.
+- Directories cannot have hard links. `metadata(ino).links` is the number of names.
+- `rename` between two hard links of the same file does nothing and keeps both (as POSIX).
+
+### 6. Unmount
 
 ```rust
 let dev = fs.unmount().await?; // commits, marks the file system clean, returns the device
@@ -356,7 +381,7 @@ if !report.problems.is_empty() {
 
 `check()` walks the tree from the root and the journal, claims every block once, and compares
 the bitmaps, group descriptors and superblock counters with what it reached. It also reports
-counts (`dirs`, `files`, `bytes`, `used_blocks`, `used_inodes`). It needs a bitmap of the whole
+counts (`dirs`, `files`, `symlinks`, `bytes`, `used_blocks`, `used_inodes`). It needs a bitmap of the whole
 partition in RAM (1 bit per 4 KiB block, e.g. 450 KiB for 14 GiB).
 
 ## Errors
@@ -365,12 +390,15 @@ partition in RAM (1 bit per 4 KiB block, e.g. 450 KiB for 14 GiB).
 |----------------------|-------------------------------------------------------------------|
 | `Io`                 | The device failed a read, write or flush.                         |
 | `NotFound`           | A path component does not exist.                                  |
-| `Exists`             | `create` / `mkdir` on a name that is taken.                       |
-| `NotDir` / `IsDir`   | A directory was expected, or a file was.                          |
+| `Exists`             | `create`, `mkdir`, `symlink` or `hard_link` on a name that is taken. |
+| `NotDir` / `IsDir`   | A directory was expected, or a file was (also `hard_link` of a directory). |
 | `NotEmpty`           | `remove` of a directory that has entries.                         |
 | `NoSpace`            | No free blocks or inodes.                                         |
 | `BadName`            | An empty name, `.`, `..`, longer than 255 bytes, or with a NUL.  |
 | `TooLarge`           | Past the largest file size (2^32 blocks, 16 TiB).                 |
+| `TooManyLinks`       | `hard_link` of a file that has 65000 names.                       |
+| `LinkLoop`           | More than 40 symbolic links on the way of a path.                 |
+| `BadTarget`          | A `symlink` target that is empty, over 4095 bytes, or has a NUL.  |
 | `ReadOnly`           | A failed write made the file system read-only until remount.      |
 | `Corrupt(&str)`      | On-disk structures are inconsistent (e.g. a bad checksum).        |
 | `Unsupported(&str)`  | Not a file system this crate makes, or a feature it does not handle. |
@@ -379,7 +407,7 @@ partition in RAM (1 bit per 4 KiB block, e.g. 450 KiB for 14 GiB).
 
 ## Limitations
 
-- Regular files and directories only: no symlinks, hard links, device nodes or extended
+- Regular files, directories, hard and symbolic links only: no device nodes or extended
   attributes. Files are created `0644`, directories `0755`, owned by root.
 - Linear directories: lookups in a directory are linear in its size. Keep directories to a
   few thousand entries.
@@ -394,7 +422,7 @@ cargo test --release
 
 The integration tests check every image with e2fsprogs (`e2fsck -fn`, `debugfs`, `mke2fs`; on
 Windows they run in WSL through `wsl -d Debian`) and with `check()`. They cover files and
-directories, deep extent trees, a full device, a power loss after every device write (also
+directories, hard and symbolic links, deep extent trees, a full device, a power loss after every device write (also
 with writes reordered between flushes, replayed both by this crate and by `e2fsck -fy`, which
 must agree), a commit cut after the commit block, failed writes, damage `check()` must find,
 and interchange with images and files Linux's tools wrote. Their RAM disk returns `Pending` once

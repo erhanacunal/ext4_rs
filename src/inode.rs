@@ -7,6 +7,7 @@ use crate::layout::{EXTRA_ISIZE, INODE_SIZE};
 pub const S_IFMT: u16 = 0xF000;
 pub const S_IFREG: u16 = 0x8000;
 pub const S_IFDIR: u16 = 0x4000;
+pub const S_IFLNK: u16 = 0xA000;
 /// `i_flags`: the inode maps its blocks with an extent tree.
 pub const EXTENTS_FL: u32 = 0x80000;
 /// `i_flags`: a hashed (htree) directory, which this crate cannot update.
@@ -24,6 +25,7 @@ mod off {
     pub const FLAGS: usize = 0x20;
     pub const BLOCK: usize = 0x28;
     pub const GENERATION: usize = 0x64;
+    pub const FILE_ACL_LO: usize = 0x68;
     pub const SIZE_HI: usize = 0x6C;
     pub const BLOCKS_HI: usize = 0x74;
     pub const CHECKSUM_LO: usize = 0x7C;
@@ -60,6 +62,18 @@ impl Inode {
         i
     }
 
+    /// A new symbolic link whose target (shorter than [`I_BLOCK`]) is kept in the inode itself,
+    /// in place of the extent tree.
+    pub fn new_fast_symlink(target: &[u8], now: u32, generation: u32) -> Self {
+        let mut i = Self::new(S_IFLNK | 0o777, now, generation);
+        set_le32(&mut i.raw, off::FLAGS, 0);
+        let area = i.i_block_mut();
+        area.fill(0);
+        area[..target.len()].copy_from_slice(target);
+        i.set_size(target.len() as u64);
+        i
+    }
+
     pub fn mode(&self) -> u16 {
         le16(&self.raw, off::MODE)
     }
@@ -70,6 +84,22 @@ impl Inode {
 
     pub fn is_file(&self) -> bool {
         self.mode() & S_IFMT == S_IFREG
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.mode() & S_IFMT == S_IFLNK
+    }
+
+    /// Whether this is a symbolic link with its target in the inode: as Linux decides it, one
+    /// that holds no blocks (an extended attribute block aside).
+    pub fn is_fast_symlink(&self) -> bool {
+        let ea = if le32(&self.raw, off::FILE_ACL_LO) != 0 { crate::BLOCK_SIZE as u64 / 512 } else { 0 };
+        self.is_symlink() && self.sectors() == ea
+    }
+
+    /// Whether `i_block` maps blocks (not for a fast symbolic link, a device node, a socket...).
+    pub fn maps_blocks(&self) -> bool {
+        self.is_file() || self.is_dir() || self.is_symlink() && !self.is_fast_symlink()
     }
 
     pub fn size(&self) -> u64 {
@@ -115,6 +145,11 @@ impl Inode {
     /// Marks a change of contents: mtime and ctime.
     pub fn touch(&mut self, now: u32) {
         set_le32(&mut self.raw, off::MTIME, now);
+        set_le32(&mut self.raw, off::CTIME, now);
+    }
+
+    /// Marks a change of the inode only (its link count): ctime.
+    pub fn touch_ctime(&mut self, now: u32) {
         set_le32(&mut self.raw, off::CTIME, now);
     }
 

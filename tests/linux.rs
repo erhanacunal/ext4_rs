@@ -23,6 +23,10 @@ fn reads_what_linux_wrote() {
              /usr/sbin/debugfs -w -R 'mkdir /dir' \"$IMG\"; \
              /usr/sbin/debugfs -w -R 'write /tmp/ext4rs-a /dir/a.bin' \"$IMG\"; \
              /usr/sbin/debugfs -w -R 'write /tmp/ext4rs-b /b.txt' \"$IMG\"; \
+             /usr/sbin/debugfs -w -R 'symlink /short dir/a.bin' \"$IMG\"; \
+             /usr/sbin/debugfs -w -R \"symlink /dir/long $(printf '../dir/%.0s' $(seq 40))../b.txt\" \"$IMG\"; \
+             /usr/sbin/debugfs -w -R 'ln /dir/a.bin /a2' \"$IMG\"; \
+             /usr/sbin/debugfs -w -R 'sif /a2 links_count 2' \"$IMG\"; \
              cp /tmp/ext4rs-a \"$IMG.a\"",
         );
         assert_eq!(code, 0, "{}", text);
@@ -39,7 +43,18 @@ fn reads_what_linux_wrote() {
         let mut buf = [0u8; 64];
         let n = fs.read_at(b, 0, &mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"hello from linux");
+        // Its links: a short target, a long one, a second name.
+        assert_eq!((r.files, r.symlinks), (2, 2));
+        assert_eq!(fs.lookup("/short").await.unwrap(), Some(a));
+        assert_eq!(fs.lookup("/dir/long").await.unwrap(), Some(b));
+        assert_eq!(fs.lookup("/a2").await.unwrap(), Some(a));
+        assert_eq!(fs.metadata(a).await.unwrap().links, 2);
         // And writes to it stay clean.
+        fs.remove("/dir/a.bin").await.unwrap();
+        assert_eq!(fs.read_at(a, 0, &mut [0; 8]).await.unwrap(), 8);
+        fs.remove("/dir/long").await.unwrap();
+        fs.remove("/short").await.unwrap();
+        fs.symlink("dir/c", "/short").await.unwrap();
         let c = fs.create("/dir/c").await.unwrap();
         fs.write_at(c, 0, &pattern(5, 200_000)).await.unwrap();
         fs.remove("/b.txt").await.unwrap();
@@ -62,8 +77,13 @@ fn linux_writes_into_ours() {
         fs.mkdir("/ours").await.unwrap();
         let f = fs.create("/ours/f").await.unwrap();
         fs.write_at(f, 0, &pattern(1, 50_000)).await.unwrap();
+        fs.symlink("ours/f", "/short").await.unwrap();
+        let long = "../ours/".repeat(30) + "f";
+        fs.symlink(&long, "/ours/long").await.unwrap();
         let d = fs.unmount().await.unwrap();
         let path = d.save("ours-then-linux");
+        let (_, text) = wsl_sh(&path, "/usr/sbin/debugfs -R 'stat /short' \"$IMG\"; /usr/sbin/debugfs -R 'cat /ours/long' \"$IMG\"");
+        assert!(text.contains("Type: symlink") && text.contains("Fast link dest: \"ours/f\"") && text.contains(&long), "{}", text);
         let (code, text) = wsl_sh(
             &path,
             "set -e; head -c 1234567 /dev/urandom > /tmp/ext4rs-c; \

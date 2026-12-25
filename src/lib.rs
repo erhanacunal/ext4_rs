@@ -99,6 +99,12 @@ pub enum Error {
     BadName,
     /// Past the largest file size (2^32 blocks).
     TooLarge,
+    /// The file has as many hard links as ext4 allows (65000).
+    TooManyLinks,
+    /// More than 40 symbolic links on the way of a path (most likely a loop).
+    LinkLoop,
+    /// A symbolic link's target is empty, longer than 4095 bytes, or holds a NUL.
+    BadTarget,
     /// A failed write made the file system read-only.
     ReadOnly,
     /// The on-disk structures are inconsistent.
@@ -125,6 +131,9 @@ impl core::fmt::Display for Error {
             Error::NoSpace => f.write_str("no space left"),
             Error::BadName => f.write_str("bad name"),
             Error::TooLarge => f.write_str("file too large"),
+            Error::TooManyLinks => f.write_str("too many hard links"),
+            Error::LinkLoop => f.write_str("too many symbolic links in a path"),
+            Error::BadTarget => f.write_str("bad symbolic link target"),
             Error::ReadOnly => f.write_str("read-only after a failed write"),
             Error::Corrupt(what) => write!(f, "corrupt: {}", what),
             Error::Unsupported(what) => write!(f, "unsupported: {}", what),

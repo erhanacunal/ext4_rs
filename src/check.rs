@@ -8,10 +8,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::dir::FT_DIR;
+use crate::dir::{FT_DIR, FT_REG, FT_SYMLINK};
 use crate::fs::{Ext4, Ino};
 use crate::layout::*;
-use crate::{BLOCK_SIZE, BlockDevice, ROOT_INO, Result};
+use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result};
 
 /// Problems [`Ext4::check`] lists at most.
 const MAX_PROBLEMS: usize = 32;
@@ -20,7 +20,9 @@ const MAX_PROBLEMS: usize = 32;
 #[derive(Debug, Default, Clone)]
 pub struct CheckReport {
     pub dirs: u32,
+    /// Files, each counted once however many hard links it has.
     pub files: u32,
+    pub symlinks: u32,
     /// Bytes in files.
     pub bytes: u64,
     pub used_blocks: u64,
@@ -68,7 +70,8 @@ impl<D: BlockDevice> Ext4<D> {
 
         // The tree, from the root, and the journal.
         let mut reached: BTreeSet<Ino> = BTreeSet::new();
-        let mut refs: BTreeMap<Ino, u32> = BTreeMap::new();
+        // How many entries name an inode, and the file type they give (0 when they differ).
+        let mut refs: BTreeMap<Ino, (u32, u8)> = BTreeMap::new();
         let mut dirs = vec![(ROOT_INO, ROOT_INO)];
         reached.insert(ROOT_INO);
         reached.insert(JOURNAL_INO);
@@ -127,26 +130,44 @@ impl<D: BlockDevice> Ext4<D> {
                     }
                     dirs.push((child, ino));
                 } else {
-                    *refs.entry(child).or_insert(0) += 1;
+                    let (count, kind) = refs.entry(child).or_insert((0, ft));
+                    *count += 1;
+                    if *kind != ft {
+                        *kind = 0;
+                    }
                 }
             }
             if inode.links() as u32 != 2 + subdirs {
                 r.problem(format!("directory {}: {} links, {} subdirectories", ino, inode.links(), subdirs));
             }
         }
-        for (&ino, &count) in &refs {
+        for (&ino, &(count, ft)) in &refs {
             if !reached.insert(ino) {
                 r.problem(format!("inode {} is both a directory and a file", ino));
                 continue;
             }
-            r.files += 1;
             let inode = self.read_inode(ino).await?;
-            if !inode.is_file() {
-                r.problem(format!("inode {} is linked as a file but is not one", ino));
-                continue;
+            let what = if inode.is_symlink() { "symlink" } else { "file" };
+            match ft {
+                FT_REG if inode.is_file() => r.files += 1,
+                FT_SYMLINK if inode.is_symlink() => r.symlinks += 1,
+                _ => {
+                    r.problem(format!("inode {} has mode {:o}, its entries say type {}", ino, inode.mode(), ft));
+                    continue;
+                }
             }
             if inode.links() as u32 != count {
-                r.problem(format!("file {}: {} links, {} entries", ino, inode.links(), count));
+                r.problem(format!("{} {}: {} links, {} entries", what, ino, inode.links(), count));
+            }
+            if inode.is_symlink() {
+                match self.symlink_target(ino, &inode).await {
+                    Ok(_) => {}
+                    Err(Error::Corrupt(p)) => r.problem(format!("symlink {}: {}", ino, p)),
+                    Err(e) => return Err(e),
+                }
+                if inode.is_fast_symlink() {
+                    continue;
+                }
             }
             let mut used = 0u64;
             let end = self.extent_walk(ino, &inode, &mut |start, len, _| {
@@ -155,12 +176,14 @@ impl<D: BlockDevice> Ext4<D> {
                 Ok(())
             }).await?;
             if end as u64 > inode.size().div_ceil(BLOCK_SIZE as u64) {
-                r.problem(format!("file {}: blocks past its size {}", ino, inode.size()));
+                r.problem(format!("{} {}: blocks past its size {}", what, ino, inode.size()));
             }
             if inode.sectors() != used * 8 {
-                r.problem(format!("file {}: {} sectors for {} blocks", ino, inode.sectors(), used));
+                r.problem(format!("{} {}: {} sectors for {} blocks", what, ino, inode.sectors(), used));
             }
-            r.bytes += inode.size();
+            if inode.is_file() {
+                r.bytes += inode.size();
+            }
         }
 
         // The bitmaps and the counters against what was reached.
