@@ -6,9 +6,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::cache::Cache;
-use crate::dir::{self, FT_DIR, FT_REG, FT_SYMLINK};
+use crate::dir::{self, FT_DIR, FT_REG, FT_SOCK, FT_SYMLINK};
 use crate::extent::Mapping;
-use crate::inode::{I_BLOCK, INDEX_FL, Inode, S_IFDIR, S_IFLNK, S_IFREG};
+use crate::inode::{I_BLOCK, INDEX_FL, Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::journal::Journal;
 use crate::layout::*;
 use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result, Time};
@@ -23,7 +23,7 @@ pub enum Kind {
     Dir,
     /// A symbolic link (see [`Ext4::read_link`]).
     Symlink,
-    /// Anything else (this crate makes none).
+    /// Anything else, such as the name of a socket ([`Ext4::make_socket`]): see [`Metadata::format`].
     Other,
 }
 
@@ -37,6 +37,8 @@ pub struct Metadata {
     pub links: u32,
     /// The last change of the contents: seconds since 1970.
     pub mtime: u32,
+    /// The bits of the mode that say what it is: `S_IFREG` (0o100000), `S_IFSOCK` (0o140000), ...
+    pub format: u16,
     /// The permission bits (the low 12 of the mode). They are kept, not enforced.
     pub mode: u16,
     pub uid: u32,
@@ -395,14 +397,22 @@ impl<D: BlockDevice> Ext4<D> {
     /// Creates an empty file; [`Error::Exists`] when the name is taken.
     pub async fn create(&mut self, path: &str) -> Result<Ino> {
         let before = self.begin_change()?;
-        let result = self.create_inner(path, 0o644).await;
+        let result = self.create_inner(path, 0o644, FT_REG).await;
         self.end_change(before, result)
     }
 
     /// [`Self::create`] with the permission bits `mode` (it gives 0o644).
     pub async fn create_with(&mut self, path: &str, mode: u16) -> Result<Ino> {
         let before = self.begin_change()?;
-        let result = self.create_inner(path, mode).await;
+        let result = self.create_inner(path, mode, FT_REG).await;
+        self.end_change(before, result)
+    }
+
+    /// Makes the name of a socket, with the permission bits `mode`: an inode without contents, for
+    /// whoever serves such sockets to find by its number. [`Error::Exists`] when the name is taken.
+    pub async fn make_socket(&mut self, path: &str, mode: u16) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.create_inner(path, mode, FT_SOCK).await;
         self.end_change(before, result)
     }
 
@@ -697,6 +707,7 @@ impl<D: BlockDevice> Ext4<D> {
             size: inode.size(),
             links: inode.links() as u32,
             mtime: inode.mtime(),
+            format: inode.mode() & S_IFMT,
             mode: inode.mode() & 0o7777,
             uid: inode.uid(),
             gid: inode.gid(),
@@ -730,7 +741,8 @@ impl<D: BlockDevice> Ext4<D> {
 
     // ---- creating and removing ----
 
-    async fn create_inner(&mut self, path: &str, mode: u16) -> Result<Ino> {
+    /// `ft`: what it is, a file or a socket.
+    async fn create_inner(&mut self, path: &str, mode: u16, ft: u8) -> Result<Ino> {
         self.writable()?;
         self.maybe_commit().await?;
         let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
@@ -740,9 +752,12 @@ impl<D: BlockDevice> Ext4<D> {
         let ino = self.alloc_inode(false, self.group_of_ino(dir)).await?;
         let now = self.time();
         let generation = self.next_generation();
-        let mut inode = Inode::new(S_IFREG | mode & 0o7777, now, generation);
+        let mut inode = match ft {
+            FT_SOCK => Inode::new_socket(mode, now, generation),
+            _ => Inode::new(S_IFREG | mode & 0o7777, now, generation),
+        };
         self.write_inode(ino, &mut inode).await?;
-        self.dir_add(dir, &mut dir_inode, name, ino, FT_REG).await?;
+        self.dir_add(dir, &mut dir_inode, name, ino, ft).await?;
         dir_inode.touch(now);
         self.write_inode(dir, &mut dir_inode).await?;
         Ok(ino)

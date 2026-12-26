@@ -190,3 +190,32 @@ fn modes_owners_and_times() {
         sound(&mut fs).await;
     })
 }
+
+#[test]
+fn names_of_sockets() {
+    block_on(async {
+        let mut fs = mount(blank(34).await).await;
+        let ino = fs.make_socket("/log", 0o666).await.unwrap();
+        assert_eq!(fs.make_socket("/log", 0o666).await, Err(Error::Exists));
+        fs.make_socket("/gone", 0o600).await.unwrap();
+        fs.remove("/gone").await.unwrap();
+        let m = fs.metadata(ino).await.unwrap();
+        assert_eq!((m.kind, m.format, m.mode, m.size, m.links), (Kind::Other, 0o140000, 0o666, 0, 1));
+        assert!(fs.read_at(ino, 0, &mut [0; 8]).await.is_err());
+        assert!(fs.write_at(ino, 0, b"x").await.is_err());
+        fs.rename("/log", "/log2").await.unwrap();
+        let file = fs.create("/file").await.unwrap();
+        assert_eq!(fs.metadata(file).await.unwrap().format, 0o100000);
+        sound(&mut fs).await;
+        let d = fs.unmount().await.unwrap();
+        fsck_clean(&d, "sockets");
+        if have_e2fsprogs() {
+            let (_, text) = wsl_sh(&d.save("sockets"), "/usr/sbin/debugfs -R 'stat /log2' \"$IMG\"");
+            assert!(text.contains("Type: socket") && text.contains("Mode:  0666"), "{}", text);
+        }
+        let mut fs = mount(d).await;
+        assert_eq!(fs.lookup("/log2").await.unwrap(), Some(ino));
+        fs.remove("/log2").await.unwrap();
+        sound(&mut fs).await;
+    })
+}

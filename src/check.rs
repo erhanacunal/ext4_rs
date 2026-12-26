@@ -8,7 +8,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::dir::{FT_DIR, FT_REG, FT_SYMLINK};
+use crate::dir::{FT_DIR, FT_REG, FT_SOCK, FT_SYMLINK};
+use crate::inode::{S_IFMT, S_IFSOCK};
 use crate::fs::{Ext4, Ino};
 use crate::layout::*;
 use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result};
@@ -153,6 +154,7 @@ impl<D: BlockDevice> Ext4<D> {
             match ft {
                 FT_REG if inode.is_file() => r.files += 1,
                 FT_SYMLINK if inode.is_symlink() => r.symlinks += 1,
+                FT_SOCK if inode.mode() & S_IFMT == S_IFSOCK => {}
                 _ => {
                     r.problem(format!("inode {} has mode {:o}, its entries say type {}", ino, inode.mode(), ft));
                     continue;
@@ -167,9 +169,9 @@ impl<D: BlockDevice> Ext4<D> {
                     Err(Error::Corrupt(p)) => r.problem(format!("symlink {}: {}", ino, p)),
                     Err(e) => return Err(e),
                 }
-                if inode.is_fast_symlink() {
-                    continue;
-                }
+            }
+            if !inode.maps_blocks() {
+                continue;
             }
             let mut used = 0u64;
             let end = self.extent_walk(ino, &inode, &mut |start, len, _| {

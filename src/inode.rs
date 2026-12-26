@@ -9,6 +9,7 @@ pub const S_IFMT: u16 = 0xF000;
 pub const S_IFREG: u16 = 0x8000;
 pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFLNK: u16 = 0xA000;
+pub const S_IFSOCK: u16 = 0xC000;
 /// `i_flags`: the inode maps its blocks with an extent tree.
 pub const EXTENTS_FL: u32 = 0x80000;
 /// `i_flags`: a hashed (htree) directory, which this crate cannot update.
@@ -76,6 +77,14 @@ impl Inode {
         set_le32(&mut i.raw, off::GENERATION, generation);
         set_le16(&mut i.raw, off::EXTRA_ISIZE, EXTRA_ISIZE);
         crate::extent::init_root(i.i_block_mut());
+        i
+    }
+
+    /// The name of a socket, with the permission bits `mode`: it maps no blocks.
+    pub fn new_socket(mode: u16, now: Time, generation: u32) -> Self {
+        let mut i = Self::new(S_IFSOCK | mode & 0o7777, now, generation);
+        set_le32(&mut i.raw, off::FLAGS, 0);
+        i.i_block_mut().fill(0);
         i
     }
 
