@@ -11,7 +11,7 @@ use crate::extent::Mapping;
 use crate::inode::{I_BLOCK, INDEX_FL, Inode, S_IFDIR, S_IFLNK, S_IFREG};
 use crate::journal::Journal;
 use crate::layout::*;
-use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result};
+use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result, Time};
 
 /// An inode number.
 pub type Ino = u32;
@@ -32,10 +32,32 @@ pub struct Metadata {
     pub kind: Kind,
     /// Bytes in a file; of a symbolic link, the length of its target.
     pub size: u64,
-    /// Names a file has (hard links); a directory has 2 and one for each subdirectory.
+    /// Names a file has (hard links); a directory has 2 and one for each subdirectory. 0: it was
+    /// removed, but is held (see [`Ext4::hold`]).
     pub links: u32,
-    /// Seconds since 1970.
+    /// The last change of the contents: seconds since 1970.
     pub mtime: u32,
+    /// The permission bits (the low 12 of the mode). They are kept, not enforced.
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    /// The last change of the contents (`mtime`, more exactly).
+    pub modified: Time,
+    /// The last change of the contents or of what is known of the file.
+    pub changed: Time,
+    /// When it was made, or what [`Ext4::change`] set: reading does not set it.
+    pub accessed: Time,
+}
+
+/// What [`Ext4::change`] sets; `None` stays as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// The permission bits (the low 12).
+    pub mode: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub accessed: Option<Time>,
+    pub modified: Option<Time>,
 }
 
 /// One entry [`Ext4::read_dir`] hands out (`.` and `..` left out).
@@ -95,6 +117,10 @@ pub struct Ext4<D: BlockDevice> {
     pub(crate) committed_at: u64,
     pub(crate) commit_blocks: usize,
     pub(crate) generation: u32,
+    /// Inodes in use, and how often: their last name's removal does not free them.
+    pub(crate) held: BTreeMap<Ino, u32>,
+    /// Inodes without names that were held, in the order of the list on the device.
+    pub(crate) orphans: Vec<Ino>,
     /// Whether mount found the file system not cleanly unmounted, and replayed a transaction.
     pub(crate) unclean: bool,
     pub(crate) replayed: bool,
@@ -174,6 +200,8 @@ impl<D: BlockDevice> Ext4<D> {
             failed: false,
             committed_at: 0,
             commit_blocks,
+            held: BTreeMap::new(),
+            orphans: Vec::new(),
             unclean,
             replayed,
             busy: false,
@@ -186,7 +214,45 @@ impl<D: BlockDevice> Ext4<D> {
         let count = fs.sb.u16(sb::MNT_COUNT);
         fs.sb.set_u16(sb::MNT_COUNT, count.wrapping_add(1));
         fs.write_sb_direct().await?;
+        fs.release_left_orphans().await?;
         Ok(fs)
+    }
+
+    /// Frees the files that were removed but in use when the power went (or the file system was
+    /// left mounted), and ends what Linux did not of cutting a file (it is in the same list).
+    async fn release_left_orphans(&mut self) -> Result<()> {
+        let mut next = self.sb.u32(sb::LAST_ORPHAN);
+        if next == 0 {
+            return Ok(());
+        }
+        // Each is freed in one transaction with the list's new start. A list that leads
+        // nowhere, or in a circle (what was freed is no orphan), ends there.
+        while next >= FIRST_INO && next <= self.geo.total_inodes() {
+            let mut inode = self.read_inode(next).await?;
+            let ino = core::mem::replace(&mut next, inode.dtime());
+            if inode.mode() == 0 || inode.links() == 0 && !self.inode_used(ino).await? {
+                break;
+            }
+            self.set_first_orphan(next);
+            if inode.links() == 0 {
+                self.release(ino, inode).await?;
+            } else {
+                if inode.is_file() {
+                    let blocks = inode.size().div_ceil(BLOCK_SIZE as u64) as u32;
+                    self.extent_truncate(ino, &mut inode, blocks).await?;
+                }
+                inode.set_dtime(0);
+                self.write_inode(ino, &mut inode).await?;
+            }
+            self.maybe_commit().await?;
+        }
+        self.set_first_orphan(0);
+        self.commit().await
+    }
+
+    fn set_first_orphan(&mut self, ino: Ino) {
+        self.sb.set_u32(sb::LAST_ORPHAN, ino);
+        self.sb_dirty = true;
     }
 
     /// Groups e2fsck (or Linux) left uninitialized get their bitmaps built in the cache (dirty,
@@ -216,9 +282,15 @@ impl<D: BlockDevice> Ext4<D> {
         }
     }
 
-    /// Commits what is pending, marks the file system clean and hands the device back.
+    /// Commits what is pending, marks the file system clean and hands the device back. Files
+    /// that were removed while held ([`Self::hold`]) go now.
     pub async fn unmount(mut self) -> Result<D> {
         self.recover_cancelled();
+        self.held.clear();
+        while let Some(&ino) = self.orphans.last().filter(|_| !self.failed) {
+            self.maybe_commit().await?;
+            self.release_orphan(ino).await?;
+        }
         self.commit().await?;
         let incompat = self.sb.u32(sb::FEATURE_INCOMPAT);
         self.sb.set_u32(sb::FEATURE_INCOMPAT, incompat & !INCOMPAT_RECOVER);
@@ -262,6 +334,10 @@ impl<D: BlockDevice> Ext4<D> {
 
     pub(crate) fn now(&self) -> u32 {
         self.dev.now()
+    }
+
+    pub(crate) fn time(&self) -> Time {
+        self.dev.time()
     }
 
     /// Fails changes once a write failed.
@@ -319,15 +395,65 @@ impl<D: BlockDevice> Ext4<D> {
     /// Creates an empty file; [`Error::Exists`] when the name is taken.
     pub async fn create(&mut self, path: &str) -> Result<Ino> {
         let before = self.begin_change()?;
-        let result = self.create_inner(path).await;
+        let result = self.create_inner(path, 0o644).await;
+        self.end_change(before, result)
+    }
+
+    /// [`Self::create`] with the permission bits `mode` (it gives 0o644).
+    pub async fn create_with(&mut self, path: &str, mode: u16) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.create_inner(path, mode).await;
         self.end_change(before, result)
     }
 
     /// Creates an empty directory; [`Error::Exists`] when the name is taken.
     pub async fn mkdir(&mut self, path: &str) -> Result<Ino> {
         let before = self.begin_change()?;
-        let result = self.mkdir_inner(path).await;
+        let result = self.mkdir_inner(path, 0o755).await;
         self.end_change(before, result)
+    }
+
+    /// [`Self::mkdir`] with the permission bits `mode` (it gives 0o755).
+    pub async fn mkdir_with(&mut self, path: &str, mode: u16) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.mkdir_inner(path, mode).await;
+        self.end_change(before, result)
+    }
+
+    /// Sets the permission bits, owner and times of `ino` that `changes` has.
+    pub async fn change(&mut self, ino: Ino, changes: &Changes) -> Result<()> {
+        let before = self.begin_change()?;
+        let result = self.change_inner(ino, changes).await;
+        self.end_change(before, result)
+    }
+
+    /// Keeps `ino` when its last name is removed (or replaced by [`Self::rename`]), as an open
+    /// file is kept: it can be read and written until [`Self::let_go`] was called as often as
+    /// this. Nothing is written for it: after a power loss a file without names is freed by the
+    /// next mount.
+    pub fn hold(&mut self, ino: Ino) {
+        *self.held.entry(ino).or_insert(0) += 1;
+    }
+
+    /// Ends one [`Self::hold`] of `ino`; with the last, a file without names is freed.
+    pub async fn let_go(&mut self, ino: Ino) -> Result<()> {
+        let Some(count) = self.held.get_mut(&ino) else { return Ok(()) };
+        *count -= 1;
+        if *count > 0 {
+            return Ok(());
+        }
+        self.held.remove(&ino);
+        if !self.orphans.contains(&ino) {
+            return Ok(());
+        }
+        let before = self.begin_change()?;
+        let result = self.let_go_inner(ino).await;
+        self.end_change(before, result)
+    }
+
+    /// The files that were removed and are still held.
+    pub fn removed_but_held(&self) -> &[Ino] {
+        &self.orphans
     }
 
     /// Gives the file `existing` a second name, `new` ([`Error::Exists`] when it is taken).
@@ -556,7 +682,7 @@ impl<D: BlockDevice> Ext4<D> {
 
     pub async fn metadata(&mut self, ino: Ino) -> Result<Metadata> {
         self.recover_cancelled();
-        let inode = self.read_inode(ino).await?;
+        let inode = self.live_inode(ino).await?;
         let kind = if inode.is_dir() {
             Kind::Dir
         } else if inode.is_file() {
@@ -566,14 +692,25 @@ impl<D: BlockDevice> Ext4<D> {
         } else {
             Kind::Other
         };
-        Ok(Metadata { kind, size: inode.size(), links: inode.links() as u32, mtime: inode.mtime() })
+        Ok(Metadata {
+            kind,
+            size: inode.size(),
+            links: inode.links() as u32,
+            mtime: inode.mtime(),
+            mode: inode.mode() & 0o7777,
+            uid: inode.uid(),
+            gid: inode.gid(),
+            modified: inode.modified(),
+            changed: inode.changed(),
+            accessed: inode.accessed(),
+        })
     }
 
     /// Calls `f` for each entry of the directory `ino` (`.` and `..` left out) until it
     /// returns `false`.
     pub async fn read_dir(&mut self, ino: Ino, mut f: impl FnMut(&DirEntry) -> bool) -> Result<()> {
         self.recover_cancelled();
-        let inode = self.read_inode(ino).await?;
+        let inode = self.live_inode(ino).await?;
         if !inode.is_dir() {
             return Err(Error::NotDir);
         }
@@ -593,7 +730,7 @@ impl<D: BlockDevice> Ext4<D> {
 
     // ---- creating and removing ----
 
-    async fn create_inner(&mut self, path: &str) -> Result<Ino> {
+    async fn create_inner(&mut self, path: &str, mode: u16) -> Result<Ino> {
         self.writable()?;
         self.maybe_commit().await?;
         let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
@@ -601,9 +738,9 @@ impl<D: BlockDevice> Ext4<D> {
             return Err(Error::Exists);
         }
         let ino = self.alloc_inode(false, self.group_of_ino(dir)).await?;
-        let now = self.now();
+        let now = self.time();
         let generation = self.next_generation();
-        let mut inode = Inode::new(S_IFREG | 0o644, now, generation);
+        let mut inode = Inode::new(S_IFREG | mode & 0o7777, now, generation);
         self.write_inode(ino, &mut inode).await?;
         self.dir_add(dir, &mut dir_inode, name, ino, FT_REG).await?;
         dir_inode.touch(now);
@@ -611,7 +748,7 @@ impl<D: BlockDevice> Ext4<D> {
         Ok(ino)
     }
 
-    async fn mkdir_inner(&mut self, path: &str) -> Result<Ino> {
+    async fn mkdir_inner(&mut self, path: &str, mode: u16) -> Result<Ino> {
         self.writable()?;
         self.maybe_commit().await?;
         let (dir, mut dir_inode, name) = self.resolve_parent(path).await?;
@@ -622,9 +759,9 @@ impl<D: BlockDevice> Ext4<D> {
             return Err(Error::NoSpace);
         }
         let ino = self.alloc_inode(true, self.group_of_ino(dir)).await?;
-        let now = self.now();
+        let now = self.time();
         let generation = self.next_generation();
-        let mut inode = Inode::new(S_IFDIR | 0o755, now, generation);
+        let mut inode = Inode::new(S_IFDIR | mode & 0o7777, now, generation);
         inode.set_links(2);
         let goal = self.geo.group_start(self.group_of_ino(ino));
         let (block, _) = match self.alloc_blocks(goal, 1).await {
@@ -663,7 +800,7 @@ impl<D: BlockDevice> Ext4<D> {
         if inode.links() >= LINK_MAX {
             return Err(Error::TooManyLinks);
         }
-        let now = self.now();
+        let now = self.time();
         self.dir_add(dir, &mut dir_inode, name, ino, ft).await?;
         dir_inode.touch(now);
         self.write_inode(dir, &mut dir_inode).await?;
@@ -695,7 +832,7 @@ impl<D: BlockDevice> Ext4<D> {
             None
         };
         let ino = self.alloc_inode(false, self.group_of_ino(dir)).await?;
-        let now = self.now();
+        let now = self.time();
         let generation = self.next_generation();
         let mut inode = match block {
             None => Inode::new_fast_symlink(target, now, generation),
@@ -719,13 +856,67 @@ impl<D: BlockDevice> Ext4<D> {
         Ok(ino)
     }
 
-    /// One name of `ino` is gone: frees the inode if it was the last.
+    async fn change_inner(&mut self, ino: Ino, changes: &Changes) -> Result<()> {
+        self.maybe_commit().await?;
+        let mut inode = self.live_inode(ino).await?;
+        if let Some(mode) = changes.mode {
+            inode.set_permissions(mode);
+        }
+        if let Some(id) = changes.uid {
+            inode.set_uid(id);
+        }
+        if let Some(id) = changes.gid {
+            inode.set_gid(id);
+        }
+        if let Some(t) = changes.accessed {
+            inode.set_accessed(t);
+        }
+        if let Some(t) = changes.modified {
+            inode.set_modified(t);
+        }
+        inode.touch_ctime(self.time());
+        self.write_inode(ino, &mut inode).await
+    }
+
+    async fn let_go_inner(&mut self, ino: Ino) -> Result<()> {
+        self.maybe_commit().await?;
+        self.release_orphan(ino).await
+    }
+
+    /// Takes `ino` out of the list of orphans and frees it.
+    async fn release_orphan(&mut self, ino: Ino) -> Result<()> {
+        let at = self.orphans.iter().position(|&o| o == ino).ok_or(Error::NotFound)?;
+        let inode = self.read_inode(ino).await?;
+        match at.checked_sub(1).map(|before| self.orphans[before]) {
+            None => self.set_first_orphan(inode.dtime()),
+            Some(before) => {
+                let mut before_inode = self.read_inode(before).await?;
+                before_inode.set_dtime(inode.dtime());
+                self.write_inode(before, &mut before_inode).await?;
+            }
+        }
+        self.release(ino, inode).await?;
+        self.orphans.remove(at);
+        Ok(())
+    }
+
+    /// One name of `ino` is gone: frees the inode if it was the last, unless it is held.
     async fn drop_link(&mut self, ino: Ino, mut inode: Inode) -> Result<()> {
         if inode.is_dir() || inode.links() <= 1 {
-            return self.release(ino, inode).await;
+            if !self.held.contains_key(&ino) {
+                return self.release(ino, inode).await;
+            }
+            // As Linux keeps it: first in the list of orphans, which a mount frees.
+            inode.set_links(0);
+            inode.set_dtime(self.sb.u32(sb::LAST_ORPHAN));
+            inode.touch_ctime(self.time());
+            self.write_inode(ino, &mut inode).await?;
+            self.set_first_orphan(ino);
+            self.orphans.insert(0, ino);
+            return Ok(());
         }
         inode.set_links(inode.links() - 1);
-        let now = self.now();
+        let now = self.time();
         inode.touch_ctime(now);
         self.write_inode(ino, &mut inode).await
     }
@@ -736,10 +927,9 @@ impl<D: BlockDevice> Ext4<D> {
             self.extent_truncate(ino, &mut inode, 0).await?;
         }
         let dir = inode.is_dir();
-        let now = self.now();
         inode.set_links(0);
         inode.set_size(0);
-        inode.set_dtime(now);
+        inode.set_dtime(self.now());
         self.write_inode(ino, &mut inode).await?;
         self.free_inode(ino, dir).await
     }
@@ -754,7 +944,7 @@ impl<D: BlockDevice> Ext4<D> {
             return Err(Error::NotEmpty);
         }
         self.dir_remove(dir, &dir_inode, name).await?;
-        let now = self.now();
+        let now = self.time();
         if inode.is_dir() {
             dir_inode.set_links(dir_inode.links() - 1);
         }
@@ -798,7 +988,7 @@ impl<D: BlockDevice> Ext4<D> {
                 _ => {}
             }
         }
-        let now = self.now();
+        let now = self.time();
         // The new name first, then the old one goes; the parents' inodes are re-read as each
         // step changes them.
         let mut to_dir_inode = to_dir_inode;
@@ -832,8 +1022,18 @@ impl<D: BlockDevice> Ext4<D> {
 
     // ---- file contents ----
 
-    async fn file_inode(&mut self, ino: Ino) -> Result<Inode> {
+    /// An inode that is in use: one that was freed is [`Error::NotFound`], whatever number the
+    /// caller kept.
+    async fn live_inode(&mut self, ino: Ino) -> Result<Inode> {
         let inode = self.read_inode(ino).await?;
+        if inode.mode() == 0 || inode.links() == 0 && !self.orphans.contains(&ino) {
+            return Err(Error::NotFound);
+        }
+        Ok(inode)
+    }
+
+    async fn file_inode(&mut self, ino: Ino) -> Result<Inode> {
+        let inode = self.live_inode(ino).await?;
         if inode.is_dir() {
             return Err(Error::IsDir);
         }
@@ -952,7 +1152,7 @@ impl<D: BlockDevice> Ext4<D> {
                 inode.add_blocks(run as i64);
             }
             done += span;
-            let now = self.now();
+            let now = self.time();
             inode.touch(now);
             if pos + span as u64 > inode.size() {
                 inode.set_size(pos + span as u64);
@@ -1010,7 +1210,7 @@ impl<D: BlockDevice> Ext4<D> {
             }
         }
         inode.set_size(len);
-        let now = self.now();
+        let now = self.time();
         inode.touch(now);
         self.write_inode(ino, &mut inode).await
     }

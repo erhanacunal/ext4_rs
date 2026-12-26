@@ -76,6 +76,7 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Res
     let root_block = journal_start + journal_blocks as u64;
     let lost_found_block = root_block + 1;
     let now = dev.now();
+    let time = dev.time();
 
     // Superblock (the primary; copies differ in s_block_group_nr).
     let mut sb = Superblock { raw: [0; SB_SIZE] };
@@ -118,17 +119,17 @@ pub async fn format<D: BlockDevice>(dev: &mut D, options: &FormatOptions) -> Res
     let seed = sb.csum_seed();
 
     // Inodes: root, journal, lost+found.
-    let mut root = Inode::new(S_IFDIR | 0o755, now, 0);
+    let mut root = Inode::new(S_IFDIR | 0o755, time, 0);
     root.set_links(3);
     root.set_size(BLOCK_SIZE as u64);
     root.add_blocks(1);
     set_root_extents(&mut root, &[(0, root_block, 1)]);
-    let mut lost_found = Inode::new(S_IFDIR | 0o700, now, 0);
+    let mut lost_found = Inode::new(S_IFDIR | 0o700, time, 0);
     lost_found.set_links(2);
     lost_found.set_size(BLOCK_SIZE as u64);
     lost_found.add_blocks(1);
     set_root_extents(&mut lost_found, &[(0, lost_found_block, 1)]);
-    let mut jinode = Inode::new(S_IFREG | 0o600, now, 0);
+    let mut jinode = Inode::new(S_IFREG | 0o600, time, 0);
     jinode.set_size(journal_blocks as u64 * BLOCK_SIZE as u64);
     jinode.add_blocks(journal_blocks as i64);
     let mut list: Vec<(u32, u64, u32)> = Vec::new();

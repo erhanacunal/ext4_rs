@@ -35,7 +35,7 @@ mod layout;
 mod mkfs;
 
 pub use check::CheckReport;
-pub use fs::{DirEntry, Ext4, Ino, Kind, Metadata, MountOptions, Stats};
+pub use fs::{Changes, DirEntry, Ext4, Ino, Kind, Metadata, MountOptions, Stats};
 pub use mkfs::{FormatOptions, format};
 
 /// The block size of every file system this crate makes or mounts.
@@ -75,6 +75,17 @@ pub trait BlockDevice {
     fn now(&self) -> u32 {
         0
     }
+    /// The same more exactly, for files' timestamps: a device with a finer clock gives it here.
+    fn time(&self) -> Time {
+        Time { seconds: self.now() as i64, nanos: 0 }
+    }
+}
+
+/// A timestamp: seconds since 1970 and nanoseconds. ext4 keeps the years 1901 to 2446.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Time {
+    pub seconds: i64,
+    pub nanos: u32,
 }
 
 /// Why an operation failed.

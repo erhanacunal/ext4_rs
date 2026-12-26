@@ -83,6 +83,8 @@ pub mod sb {
     pub const UUID: usize = 0x68;
     pub const VOLUME_NAME: usize = 0x78;
     pub const JOURNAL_INUM: usize = 0xE0;
+    /// The first orphan: an inode without names that was in use (each names the next).
+    pub const LAST_ORPHAN: usize = 0xE8;
     pub const HASH_SEED: usize = 0xEC;
     pub const DEF_HASH_VERSION: usize = 0xFC;
     pub const JNL_BACKUP_TYPE: usize = 0xFD;

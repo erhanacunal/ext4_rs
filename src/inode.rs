@@ -2,6 +2,7 @@
 
 use crate::bytes::*;
 use crate::crc32c::crc32c;
+use crate::Time;
 use crate::layout::{EXTRA_ISIZE, INODE_SIZE};
 
 pub const S_IFMT: u16 = 0xF000;
@@ -15,11 +16,13 @@ pub const INDEX_FL: u32 = 0x1000;
 
 mod off {
     pub const MODE: usize = 0x0;
+    pub const UID_LO: usize = 0x2;
     pub const SIZE_LO: usize = 0x4;
     pub const ATIME: usize = 0x8;
     pub const CTIME: usize = 0xC;
     pub const MTIME: usize = 0x10;
     pub const DTIME: usize = 0x14;
+    pub const GID_LO: usize = 0x18;
     pub const LINKS: usize = 0x1A;
     pub const BLOCKS_LO: usize = 0x1C;
     pub const FLAGS: usize = 0x20;
@@ -28,11 +31,25 @@ mod off {
     pub const FILE_ACL_LO: usize = 0x68;
     pub const SIZE_HI: usize = 0x6C;
     pub const BLOCKS_HI: usize = 0x74;
+    pub const UID_HI: usize = 0x78;
+    pub const GID_HI: usize = 0x7A;
     pub const CHECKSUM_LO: usize = 0x7C;
     pub const EXTRA_ISIZE: usize = 0x80;
     pub const CHECKSUM_HI: usize = 0x82;
+    pub const CTIME_EXTRA: usize = 0x84;
+    pub const MTIME_EXTRA: usize = 0x88;
+    pub const ATIME_EXTRA: usize = 0x8C;
     pub const CRTIME: usize = 0x90;
+    pub const CRTIME_EXTRA: usize = 0x94;
 }
+
+/// Where a time is: its seconds (32 bits, signed), and the field with two more bits of them and
+/// the nanoseconds.
+type TimeAt = (usize, usize);
+const ACCESSED: TimeAt = (off::ATIME, off::ATIME_EXTRA);
+const CHANGED: TimeAt = (off::CTIME, off::CTIME_EXTRA);
+const MODIFIED: TimeAt = (off::MTIME, off::MTIME_EXTRA);
+const CREATED: TimeAt = (off::CRTIME, off::CRTIME_EXTRA);
 
 /// The `i_block` area: the root of the extent tree.
 pub const I_BLOCK: core::ops::Range<usize> = off::BLOCK..off::BLOCK + 60;
@@ -48,11 +65,11 @@ impl Inode {
     }
 
     /// A new inode of `mode`, timestamps `now`, links 1, an empty extent tree.
-    pub fn new(mode: u16, now: u32, generation: u32) -> Self {
+    pub fn new(mode: u16, now: Time, generation: u32) -> Self {
         let mut i = Self::zeroed();
         set_le16(&mut i.raw, off::MODE, mode);
-        for at in [off::ATIME, off::CTIME, off::MTIME, off::CRTIME] {
-            set_le32(&mut i.raw, at, now);
+        for at in [ACCESSED, CHANGED, MODIFIED, CREATED] {
+            i.set_time(at, now);
         }
         set_le16(&mut i.raw, off::LINKS, 1);
         set_le32(&mut i.raw, off::FLAGS, EXTENTS_FL);
@@ -64,7 +81,7 @@ impl Inode {
 
     /// A new symbolic link whose target (shorter than [`I_BLOCK`]) is kept in the inode itself,
     /// in place of the extent tree.
-    pub fn new_fast_symlink(target: &[u8], now: u32, generation: u32) -> Self {
+    pub fn new_fast_symlink(target: &[u8], now: Time, generation: u32) -> Self {
         let mut i = Self::new(S_IFLNK | 0o777, now, generation);
         set_le32(&mut i.raw, off::FLAGS, 0);
         let area = i.i_block_mut();
@@ -76,6 +93,30 @@ impl Inode {
 
     pub fn mode(&self) -> u16 {
         le16(&self.raw, off::MODE)
+    }
+
+    /// Sets the permission bits (the low 12); the file's kind stays.
+    pub fn set_permissions(&mut self, mode: u16) {
+        let kind = self.mode() & S_IFMT;
+        set_le16(&mut self.raw, off::MODE, kind | mode & !S_IFMT);
+    }
+
+    pub fn uid(&self) -> u32 {
+        le16(&self.raw, off::UID_LO) as u32 | (le16(&self.raw, off::UID_HI) as u32) << 16
+    }
+
+    pub fn set_uid(&mut self, id: u32) {
+        set_le16(&mut self.raw, off::UID_LO, id as u16);
+        set_le16(&mut self.raw, off::UID_HI, (id >> 16) as u16);
+    }
+
+    pub fn gid(&self) -> u32 {
+        le16(&self.raw, off::GID_LO) as u32 | (le16(&self.raw, off::GID_HI) as u32) << 16
+    }
+
+    pub fn set_gid(&mut self, id: u32) {
+        set_le16(&mut self.raw, off::GID_LO, id as u16);
+        set_le16(&mut self.raw, off::GID_HI, (id >> 16) as u16);
     }
 
     pub fn is_dir(&self) -> bool {
@@ -142,15 +183,55 @@ impl Inode {
         le32(&self.raw, off::MTIME)
     }
 
-    /// Marks a change of contents: mtime and ctime.
-    pub fn touch(&mut self, now: u32) {
-        set_le32(&mut self.raw, off::MTIME, now);
-        set_le32(&mut self.raw, off::CTIME, now);
+    fn time(&self, (low, extra): TimeAt) -> Time {
+        let extra = le32(&self.raw, extra);
+        // Two bits more than 32 for the seconds, over the signed low half.
+        let seconds = le32(&self.raw, low) as i32 as i64 + ((extra as i64 & 3) << 32);
+        Time { seconds, nanos: extra >> 2 }
     }
 
-    /// Marks a change of the inode only (its link count): ctime.
-    pub fn touch_ctime(&mut self, now: u32) {
-        set_le32(&mut self.raw, off::CTIME, now);
+    fn set_time(&mut self, (low, extra): TimeAt, t: Time) {
+        // What fits: 1901 to 2446.
+        let seconds = t.seconds.clamp(i32::MIN as i64, i32::MAX as i64 + (3 << 32));
+        let epoch = ((seconds - seconds as i32 as i64) >> 32) as u32;
+        set_le32(&mut self.raw, low, seconds as u32);
+        set_le32(&mut self.raw, extra, epoch | t.nanos.min(999_999_999) << 2);
+    }
+
+    pub fn accessed(&self) -> Time {
+        self.time(ACCESSED)
+    }
+
+    pub fn set_accessed(&mut self, t: Time) {
+        self.set_time(ACCESSED, t)
+    }
+
+    pub fn modified(&self) -> Time {
+        self.time(MODIFIED)
+    }
+
+    pub fn set_modified(&mut self, t: Time) {
+        self.set_time(MODIFIED, t)
+    }
+
+    pub fn changed(&self) -> Time {
+        self.time(CHANGED)
+    }
+
+    /// Marks a change of contents: mtime and ctime.
+    pub fn touch(&mut self, now: Time) {
+        self.set_time(MODIFIED, now);
+        self.set_time(CHANGED, now);
+    }
+
+    /// Marks a change of the inode only (its link count, its mode): ctime.
+    pub fn touch_ctime(&mut self, now: Time) {
+        self.set_time(CHANGED, now);
+    }
+
+    /// When it was deleted; of an orphan (no names, but in use) the next one in their list.
+    pub fn dtime(&self) -> u32 {
+        le32(&self.raw, off::DTIME)
     }
 
     pub fn set_dtime(&mut self, now: u32) {
@@ -187,5 +268,24 @@ impl Inode {
     pub fn checksum_ok(&self, fs_seed: u32, ino: u32) -> bool {
         let c = self.checksum(fs_seed, ino);
         le16(&self.raw, off::CHECKSUM_LO) == c as u16 && le16(&self.raw, off::CHECKSUM_HI) == (c >> 16) as u16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_and_owners() {
+        let mut i = Inode::new(S_IFREG | 0o644, Time::default(), 1);
+        for (seconds, nanos) in [(0, 0), (1_763_000_000, 999_999_999), (-1, 5), (1 << 31, 1), (1 << 32, 0), (i32::MAX as i64 + (3 << 32), 7), (i32::MIN as i64, 0)] {
+            let t = Time { seconds, nanos };
+            i.set_modified(t);
+            assert_eq!(i.modified(), t);
+        }
+        i.set_uid(0x12345);
+        i.set_gid(0x67890);
+        i.set_permissions(0o4711);
+        assert_eq!((i.uid(), i.gid(), i.mode()), (0x12345, 0x67890, S_IFREG | 0o4711));
     }
 }

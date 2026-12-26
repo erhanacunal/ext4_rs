@@ -188,6 +188,13 @@ impl<D: BlockDevice> Ext4<D> {
         Err(Error::NoSpace)
     }
 
+    /// Whether the bitmap has `ino` in use.
+    pub(crate) async fn inode_used(&mut self, ino: Ino) -> Result<bool> {
+        let block = self.geo.block_bitmap(self.group_of_ino(ino)) + 1;
+        let map = self.cache.get(&mut self.dev, block).await?;
+        Ok(bit(map, (ino - 1) % self.geo.inodes_per_group))
+    }
+
     pub(crate) async fn free_inode(&mut self, ino: Ino, dir: bool) -> Result<()> {
         let g = self.group_of_ino(ino);
         let i = (ino - 1) % self.geo.inodes_per_group;

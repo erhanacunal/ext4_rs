@@ -202,7 +202,32 @@ if let Some(link) = fs.lookup_no_follow("/current").await? {   // the link itsel
 - Directories cannot have hard links. `metadata(ino).links` is the number of names.
 - `rename` between two hard links of the same file does nothing and keeps both (as POSIX).
 
-### 6. Unmount
+### 6. Modes, owners and times
+
+```rust
+let key = fs.create_with("/key", 0o600).await?;               // `create` gives 0o644
+let dir = fs.mkdir_with("/private", 0o700).await?;            // `mkdir` gives 0o755
+fs.change(key, &Changes { uid: Some(1000), modified: Some(Time { seconds: 0, nanos: 0 }), ..Default::default() }).await?;
+let m = fs.metadata(key).await?;                              // m.mode, m.uid, m.gid, m.modified...
+```
+
+They are kept, not enforced: who may do what is for the caller to decide. Timestamps come from
+`BlockDevice::now` (seconds), or `BlockDevice::time` if the device has a finer clock. Reading a
+file does not change its access time.
+
+### 7. Files that are removed while in use
+
+```rust
+fs.hold(ino);                 // somebody has it open
+fs.remove("/tmp/x").await?;   // the name goes, the file stays: read and write it by `ino`
+fs.let_go(ino).await?;        // now it goes too
+```
+
+`hold` counts, and costs nothing on the device. A file that has lost its last name but is held
+is on ext4's list of orphans: after a power loss the next mount (or e2fsck, or Linux) frees it.
+An inode number kept past that is refused (`Error::NotFound`) until it is given to a new file.
+
+### 8. Unmount
 
 ```rust
 let dev = fs.unmount().await?; // commits, marks the file system clean, returns the device

@@ -23,6 +23,8 @@ pub struct CheckReport {
     /// Files, each counted once however many hard links it has.
     pub files: u32,
     pub symlinks: u32,
+    /// Files removed but still held (see [`Ext4::hold`]), not counted in the others.
+    pub held: u32,
     /// Bytes in files.
     pub bytes: u64,
     pub used_blocks: u64,
@@ -183,6 +185,22 @@ impl<D: BlockDevice> Ext4<D> {
             }
             if inode.is_file() {
                 r.bytes += inode.size();
+            }
+        }
+
+        // What has no name but is in use.
+        for ino in self.orphans.clone() {
+            let inode = self.read_inode(ino).await?;
+            if !reached.insert(ino) || inode.links() != 0 {
+                r.problem(format!("orphan {}: {} links, or an entry", ino, inode.links()));
+                continue;
+            }
+            r.held += 1;
+            if inode.maps_blocks() {
+                self.extent_walk(ino, &inode, &mut |start, len, _| {
+                    claim(&mut r, ino, start, len);
+                    Ok(())
+                }).await?;
             }
         }
 
