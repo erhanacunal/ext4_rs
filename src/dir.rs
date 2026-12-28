@@ -11,6 +11,7 @@ use crate::{BLOCK_SIZE, BlockDevice, Error, Result};
 
 pub const FT_REG: u8 = 1;
 pub const FT_DIR: u8 = 2;
+pub const FT_FIFO: u8 = 5;
 pub const FT_SOCK: u8 = 6;
 pub const FT_SYMLINK: u8 = 7;
 /// Where the checksum entry starts.

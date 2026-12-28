@@ -10,6 +10,7 @@ pub const S_IFREG: u16 = 0x8000;
 pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFLNK: u16 = 0xA000;
 pub const S_IFSOCK: u16 = 0xC000;
+pub const S_IFIFO: u16 = 0x1000;
 /// `i_flags`: the inode maps its blocks with an extent tree.
 pub const EXTENTS_FL: u32 = 0x80000;
 /// `i_flags`: a hashed (htree) directory, which this crate cannot update.
@@ -80,9 +81,10 @@ impl Inode {
         i
     }
 
-    /// The name of a socket, with the permission bits `mode`: it maps no blocks.
-    pub fn new_socket(mode: u16, now: Time, generation: u32) -> Self {
-        let mut i = Self::new(S_IFSOCK | mode & 0o7777, now, generation);
+    /// The name of a socket or a pipe (`format`: [`S_IFSOCK`], [`S_IFIFO`]), with the permission
+    /// bits `mode`: it maps no blocks.
+    pub fn new_name(format: u16, mode: u16, now: Time, generation: u32) -> Self {
+        let mut i = Self::new(format | mode & 0o7777, now, generation);
         set_le32(&mut i.raw, off::FLAGS, 0);
         i.i_block_mut().fill(0);
         i

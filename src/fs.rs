@@ -5,10 +5,11 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::alloc_bits::META_RESERVE;
 use crate::cache::Cache;
-use crate::dir::{self, FT_DIR, FT_REG, FT_SOCK, FT_SYMLINK};
+use crate::dir::{self, FT_DIR, FT_FIFO, FT_REG, FT_SOCK, FT_SYMLINK};
 use crate::extent::Mapping;
-use crate::inode::{I_BLOCK, INDEX_FL, Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use crate::inode::{I_BLOCK, INDEX_FL, Inode, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::journal::Journal;
 use crate::layout::*;
 use crate::{BLOCK_SIZE, BlockDevice, Error, ROOT_INO, Result, Time};
@@ -23,7 +24,7 @@ pub enum Kind {
     Dir,
     /// A symbolic link (see [`Ext4::read_link`]).
     Symlink,
-    /// Anything else, such as the name of a socket ([`Ext4::make_socket`]): see [`Metadata::format`].
+    /// Anything else, such as the name of a socket ([`Ext4::make_socket`]) or a pipe: see [`Metadata::format`].
     Other,
 }
 
@@ -95,6 +96,8 @@ impl Default for MountOptions {
 /// Data blocks one step of [`Ext4::write_at`] allocates or writes (a transaction may commit
 /// between steps).
 const WRITE_STEP: u32 = 1024;
+/// Blocks [`Ext4::allocate`] fills with zeros at once.
+const ZERO_STEP: u32 = 32;
 
 /// Symbolic links one path may lead through (Linux's `MAXSYMLINKS`).
 const MAX_FOLLOW: usize = 40;
@@ -416,6 +419,13 @@ impl<D: BlockDevice> Ext4<D> {
         self.end_change(before, result)
     }
 
+    /// Makes the name of a pipe: as [`Self::make_socket`], for whoever serves named pipes.
+    pub async fn make_fifo(&mut self, path: &str, mode: u16) -> Result<Ino> {
+        let before = self.begin_change()?;
+        let result = self.create_inner(path, mode, FT_FIFO).await;
+        self.end_change(before, result)
+    }
+
     /// Creates an empty directory; [`Error::Exists`] when the name is taken.
     pub async fn mkdir(&mut self, path: &str) -> Result<Ino> {
         let before = self.begin_change()?;
@@ -526,6 +536,20 @@ impl<D: BlockDevice> Ext4<D> {
     pub async fn set_len(&mut self, ino: Ino, len: u64) -> Result<()> {
         let before = self.begin_change()?;
         let result = self.set_len_inner(ino, len).await;
+        self.end_change(before, result)
+    }
+
+    /// Gives the file blocks for all of `offset..offset + len`, so that writing there needs no
+    /// room any more. Holes become blocks of zeros; what is there stays, and a file that ends
+    /// before the range does grows to its end. [`Error::NoSpace`], with nothing changed, when
+    /// there is not room for all of it.
+    ///
+    /// Zeros are written, which takes time: at most `step` bytes' worth of blocks are looked at
+    /// (at least one block). Returns where it got to, `offset + len` once all is done; or less
+    /// than a step further when the extent tree itself found no room.
+    pub async fn allocate(&mut self, ino: Ino, offset: u64, len: u64, step: u64) -> Result<u64> {
+        let before = self.begin_change()?;
+        let result = self.allocate_inner(ino, offset, len, step).await;
         self.end_change(before, result)
     }
 
@@ -741,7 +765,7 @@ impl<D: BlockDevice> Ext4<D> {
 
     // ---- creating and removing ----
 
-    /// `ft`: what it is, a file or a socket.
+    /// `ft`: what it is, a file, a socket or a pipe.
     async fn create_inner(&mut self, path: &str, mode: u16, ft: u8) -> Result<Ino> {
         self.writable()?;
         self.maybe_commit().await?;
@@ -753,7 +777,8 @@ impl<D: BlockDevice> Ext4<D> {
         let now = self.time();
         let generation = self.next_generation();
         let mut inode = match ft {
-            FT_SOCK => Inode::new_socket(mode, now, generation),
+            FT_SOCK => Inode::new_name(S_IFSOCK, mode, now, generation),
+            FT_FIFO => Inode::new_name(S_IFIFO, mode, now, generation),
             _ => Inode::new(S_IFREG | mode & 0o7777, now, generation),
         };
         self.write_inode(ino, &mut inode).await?;
@@ -1201,6 +1226,74 @@ impl<D: BlockDevice> Ext4<D> {
             self.dev.write(p, tmp).await?;
         }
         Ok(())
+    }
+
+    async fn allocate_inner(&mut self, ino: Ino, offset: u64, len: u64, step: u64) -> Result<u64> {
+        self.writable()?;
+        let bs = BLOCK_SIZE as u64;
+        let end = offset.checked_add(len).ok_or(Error::TooLarge)?;
+        if end.div_ceil(bs) > u32::MAX as u64 {
+            return Err(Error::TooLarge);
+        }
+        let mut inode = self.file_inode(ino).await?;
+        let (first, last) = ((offset / bs) as u32, end.div_ceil(bs) as u32);
+        // Whether there is room for all of it, before anything is changed.
+        let (mut at, mut missing) = (first, 0u64);
+        while at < last {
+            let run = match self.extent_map(ino, &inode, at).await? {
+                Mapping::Mapped(_, run) => run.min(last - at),
+                Mapping::Hole(run) => {
+                    let run = run.min(last - at);
+                    missing += run as u64;
+                    run
+                }
+            };
+            at += run;
+        }
+        if missing > self.sb.free_blocks().saturating_sub(META_RESERVE) {
+            return Err(Error::NoSpace);
+        }
+        let last = last.min(first.saturating_add(step.div_ceil(bs).clamp(1, u32::MAX as u64) as u32));
+        let mut zeros = Vec::new();
+        let mut at = first;
+        while at < last {
+            self.maybe_commit().await?;
+            let run = match self.extent_map(ino, &inode, at).await? {
+                Mapping::Mapped(_, run) => run.min(last - at),
+                Mapping::Hole(hole) => {
+                    let goal = self.data_goal(ino, &inode, at).await?;
+                    let (pblk, run) = match self.alloc_blocks(goal, hole.min(last - at).min(ZERO_STEP)).await {
+                        Ok(found) => found,
+                        Err(Error::NoSpace) if at > first => break,
+                        Err(e) => return Err(e),
+                    };
+                    zeros.resize(ZERO_STEP as usize * BLOCK_SIZE, 0u8);
+                    if let Err(e) = self.dev.write(pblk, &zeros[..run as usize * BLOCK_SIZE]).await {
+                        self.failed = true;
+                        return Err(e.into());
+                    }
+                    if let Err(e) = self.extent_insert(ino, &mut inode, at, pblk, run).await {
+                        self.free_blocks(pblk, run).await?;
+                        if e == Error::NoSpace && at > first {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                    inode.add_blocks(run as i64);
+                    run
+                }
+            };
+            at += run;
+            // The size with every step: a file has no blocks past its end.
+            let reached = (at as u64 * bs).min(end);
+            if reached > inode.size() {
+                inode.set_size(reached);
+            }
+            let now = self.time();
+            inode.touch(now);
+            self.write_inode(ino, &mut inode).await?;
+        }
+        Ok((at as u64 * bs).min(end))
     }
 
     async fn set_len_inner(&mut self, ino: Ino, len: u64) -> Result<()> {

@@ -219,3 +219,24 @@ fn names_of_sockets() {
         sound(&mut fs).await;
     })
 }
+
+#[test]
+fn names_of_pipes() {
+    block_on(async {
+        let mut fs = mount(blank(35).await).await;
+        let ino = fs.make_fifo("/pipe", 0o620).await.unwrap();
+        assert_eq!(fs.make_fifo("/pipe", 0o620).await, Err(Error::Exists));
+        let m = fs.metadata(ino).await.unwrap();
+        assert_eq!((m.kind, m.format, m.mode, m.size, m.links), (Kind::Other, 0o010000, 0o620, 0, 1));
+        assert!(fs.write_at(ino, 0, b"x").await.is_err());
+        assert!(fs.allocate(ino, 0, 1, 1).await.is_err());
+        fs.hard_link("/pipe", "/same").await.unwrap();
+        sound(&mut fs).await;
+        let d = fs.unmount().await.unwrap();
+        fsck_clean(&d, "pipes");
+        if have_e2fsprogs() {
+            let (_, text) = wsl_sh(&d.save("pipes"), "/usr/sbin/debugfs -R 'stat /same' \"$IMG\"");
+            assert!(text.contains("Type: FIFO") && text.contains("Mode:  0620"), "{}", text);
+        }
+    })
+}

@@ -192,8 +192,11 @@ if let Some(link) = fs.lookup_no_follow("/current").await? {   // the link itsel
 }
 ```
 
-- `make_socket(path, mode)` makes the name of a socket, an inode without data that only says
-  what it is (`Metadata::format`).
+- `make_socket(path, mode)` makes the name of a socket and `make_fifo(path, mode)` that of a
+  pipe, inodes without data that only say what they are (`Metadata::format`).
+- `allocate(ino, offset, len, step)` gives a file blocks before they are written, so that
+  writing cannot fail for want of room. It writes zeros, `step` bytes of them at a time: call
+  it again from where it got to.
 - Symbolic links on the way of a path are always followed. As the last component, `lookup`
   follows one; `remove`, `rename`, `hard_link` and `lookup_no_follow` act on the link itself,
   and `create`, `mkdir` and `symlink` find the name taken (`Error::Exists`).
@@ -417,7 +420,7 @@ partition in RAM (1 bit per 4 KiB block, e.g. 450 KiB for 14 GiB).
 |----------------------|-------------------------------------------------------------------|
 | `Io`                 | The device failed a read, write or flush.                         |
 | `NotFound`           | A path component does not exist.                                  |
-| `Exists`             | `create`, `mkdir`, `symlink`, `make_socket` or `hard_link` on a name that is taken. |
+| `Exists`             | `create`, `mkdir`, `symlink`, `make_socket`, `make_fifo` or `hard_link` on a name that is taken. |
 | `NotDir` / `IsDir`   | A directory was expected, or a file was (also `hard_link` of a directory). |
 | `NotEmpty`           | `remove` of a directory that has entries.                         |
 | `NoSpace`            | No free blocks or inodes.                                         |

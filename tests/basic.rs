@@ -255,3 +255,50 @@ fn check_finds_damage() {
         }
     })
 }
+
+#[test]
+fn room_ahead() {
+    block_on(async {
+        let mut fs = mount(fresh(140, 12).await).await;
+        let ino = fs.create("/f").await.unwrap();
+        // Data with holes around it.
+        let data = pattern(3, 10_000);
+        fs.write_at(ino, 50_000, &data).await.unwrap();
+        let free = fs.stats().free_blocks;
+        let (offset, len) = (5000u64, 300_000u64);
+        let (mut at, mut calls) = (offset, 0);
+        while at < offset + len {
+            let next = fs.allocate(ino, at, offset + len - at, 64 << 10).await.unwrap();
+            assert!(next > at && next - at <= 64 << 10);
+            at = next;
+            calls += 1;
+        }
+        assert!(at == offset + len && calls >= 5);
+        assert_eq!(fs.metadata(ino).await.unwrap().size, offset + len);
+        let mut wanted = vec![0; (offset + len) as usize];
+        wanted[50_000..60_000].copy_from_slice(&data);
+        let mut back = vec![1; wanted.len()];
+        fs.read_at(ino, 0, &mut back).await.unwrap();
+        assert!(back == wanted);
+        // Blocks 1 to 74, of which 12 to 14 were there.
+        assert_eq!(free - fs.stats().free_blocks, 71);
+        // Once more, and inside: nothing to do, and the file does not shrink.
+        assert_eq!(fs.allocate(ino, 5000, 100, 1 << 20).await, Ok(5100));
+        assert_eq!((free - fs.stats().free_blocks, fs.metadata(ino).await.unwrap().size), (71, offset + len));
+        // More than there is: refused before anything is changed.
+        let free = fs.stats().free_blocks;
+        assert_eq!(fs.allocate(ino, 0, 1 << 30, 1 << 20).await, Err(Error::NoSpace));
+        assert_eq!((fs.stats().free_blocks, fs.metadata(ino).await.unwrap().size), (free, offset + len));
+        // What was given can be written when the device is full.
+        let big = fs.create("/big").await.unwrap();
+        let chunk = pattern(9, 1 << 20);
+        let mut total = 0;
+        while let Ok(n @ 1..) = fs.write_at(big, total, &chunk).await {
+            total += n as u64;
+        }
+        assert_eq!(fs.write_at(big, total + 4096, b"x").await, Err(Error::NoSpace));
+        assert_eq!(fs.write_at(ino, 100_000, &chunk[..200_000]).await, Ok(200_000));
+        let d = fs.unmount().await.unwrap();
+        fsck_clean(&d, "ahead");
+    })
+}

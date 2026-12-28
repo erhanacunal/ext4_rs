@@ -1,6 +1,6 @@
 [package]
 name = "ext4_rs"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2024"
 description = "A small, async, journaled ext4 for no_std firmware: format, mount, read and write, crash-safe (fork of yuoo655/ext4_rs)."
 authors = ["yuoo655 <lenuulan@gmail.com>"]
