@@ -331,6 +331,8 @@ fn main() -> Result<(), ext4_rs::Error> {
   half-changed in memory; nothing reaches the device out of order, but do not keep using the
   `Ext4` after cancelling a write: drop it (the next mount sees the last commit) instead.
 - `read_dir` takes a plain (synchronous) closure; collect the entries and await afterwards.
+  To go on later, use `read_dir_from` with the last entry's `place + 1`: entries may be added and
+  removed in between.
 
 ## Configuration
 

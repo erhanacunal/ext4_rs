@@ -68,6 +68,9 @@ pub struct DirEntry<'a> {
     pub name: &'a [u8],
     pub ino: Ino,
     pub kind: Kind,
+    /// Where it is in the directory: greater than those before it, and the same as long as the
+    /// entry is there. From `place + 1` on [`Ext4::read_dir_from`] hands out what follows it.
+    pub place: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -743,13 +746,20 @@ impl<D: BlockDevice> Ext4<D> {
 
     /// Calls `f` for each entry of the directory `ino` (`.` and `..` left out) until it
     /// returns `false`.
-    pub async fn read_dir(&mut self, ino: Ino, mut f: impl FnMut(&DirEntry) -> bool) -> Result<()> {
+    pub async fn read_dir(&mut self, ino: Ino, f: impl FnMut(&DirEntry) -> bool) -> Result<()> {
+        self.read_dir_from(ino, 0, f).await
+    }
+
+    /// Like [`read_dir`](Self::read_dir), but only the entries whose place is `from` or after it.
+    /// Read in parts like this, a directory shows every entry that is there all the while once,
+    /// though others be added and removed between the parts.
+    pub async fn read_dir_from(&mut self, ino: Ino, from: u64, mut f: impl FnMut(&DirEntry) -> bool) -> Result<()> {
         self.recover_cancelled();
         let inode = self.live_inode(ino).await?;
         if !inode.is_dir() {
             return Err(Error::NotDir);
         }
-        self.dir_for_each(ino, &inode, |name, ino, ft| {
+        self.dir_for_each(ino, &inode, from, |place, name, ino, ft| {
             if name == b"." || name == b".." {
                 return true;
             }
@@ -759,7 +769,7 @@ impl<D: BlockDevice> Ext4<D> {
                 FT_SYMLINK => Kind::Symlink,
                 _ => Kind::Other,
             };
-            f(&DirEntry { name, ino, kind })
+            f(&DirEntry { name, ino, kind, place })
         }).await
     }
 

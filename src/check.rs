@@ -103,7 +103,7 @@ impl<D: BlockDevice> Ext4<D> {
                 r.problem(format!("directory {}: {} sectors for {} blocks", ino, inode.sectors(), used));
             }
             let mut entries: Vec<(Vec<u8>, Ino, u8)> = Vec::new();
-            self.dir_for_each(ino, &inode, |name, child, ft| {
+            self.dir_for_each(ino, &inode, 0, |_, name, child, ft| {
                 entries.push((name.to_vec(), child, ft));
                 true
             }).await?;

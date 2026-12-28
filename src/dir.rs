@@ -98,14 +98,18 @@ impl<D: BlockDevice> Ext4<D> {
         }
     }
 
-    /// Calls `f(name, inode, file type)` for each entry until it returns `false`.
-    pub(crate) async fn dir_for_each(&mut self, ino: Ino, inode: &Inode, mut f: impl FnMut(&[u8], Ino, u8) -> bool) -> Result<()> {
+    /// Calls `f(place, name, inode, file type)` for each entry from the byte `from` of the
+    /// directory on until it returns `false`. An entry keeps its place, whatever is added or
+    /// removed beside it.
+    pub(crate) async fn dir_for_each(&mut self, ino: Ino, inode: &Inode, from: u64, mut f: impl FnMut(u64, &[u8], Ino, u8) -> bool) -> Result<()> {
         let seed = self.dir_seed(ino, inode);
-        for i in 0..Self::dir_block_count(inode)? {
+        let first = (from / BLOCK_SIZE as u64).min(u32::MAX as u64) as u32;
+        for i in first..Self::dir_block_count(inode)? {
             let p = self.dir_block(ino, inode, i).await?;
             let b = self.cache.get(&mut self.dev, p).await?;
             for e in entries(b, seed)? {
-                if e.ino != 0 && !f(&b[e.at + 8..e.at + 8 + e.name_len], e.ino, e.ft) {
+                let place = i as u64 * BLOCK_SIZE as u64 + e.at as u64;
+                if e.ino != 0 && place >= from && !f(place, &b[e.at + 8..e.at + 8 + e.name_len], e.ino, e.ft) {
                     return Ok(());
                 }
             }
@@ -134,7 +138,7 @@ impl<D: BlockDevice> Ext4<D> {
 
     pub(crate) async fn dir_is_empty(&mut self, ino: Ino, inode: &Inode) -> Result<bool> {
         let mut empty = true;
-        self.dir_for_each(ino, inode, |name, _, _| {
+        self.dir_for_each(ino, inode, 0, |_, name, _, _| {
             empty = name == b"." || name == b"..";
             empty
         }).await?;

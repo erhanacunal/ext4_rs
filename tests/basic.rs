@@ -89,6 +89,46 @@ fn files_roundtrip() {
     })
 }
 
+/// A directory read in parts while what was read is removed, and more is added.
+#[test]
+fn directories_read_in_parts() {
+    block_on(async {
+        let mut fs = mount(fresh(200, 3).await).await;
+        let d = fs.mkdir("/d").await.unwrap();
+        for i in 0..500 {
+            fs.create(&format!("/d/a-rather-long-file-name-number-{:04}.txt", i)).await.unwrap();
+        }
+        let (mut from, mut seen) = (0, Vec::new());
+        loop {
+            let mut part = Vec::new();
+            fs.read_dir_from(d, from, |e| {
+                assert!(e.place >= from);
+                part.push((String::from_utf8(e.name.to_vec()).unwrap(), e.place));
+                part.len() < 7
+            }).await
+            .unwrap();
+            let Some(last) = part.last() else { break };
+            from = last.1 + 1;
+            for (name, _) in part {
+                fs.remove(&format!("/d/{name}")).await.unwrap();
+                seen.push(name);
+            }
+            // Goes to a place that was read: not seen, and in nobody's way.
+            if seen.len() < 200 {
+                fs.create(&format!("/d/n{}", seen.len())).await.unwrap();
+            }
+        }
+        seen.retain(|name| name.starts_with('a'));
+        seen.sort();
+        assert_eq!(seen.len(), 500);
+        seen.dedup();
+        assert_eq!(seen.len(), 500);
+        fs.read_dir_from(d, u64::MAX, |_| panic!("an entry")).await.unwrap();
+        let d = fs.unmount().await.unwrap();
+        fsck_clean(&d, "in-parts");
+    })
+}
+
 #[test]
 fn directories_grow_and_shrink() {
     block_on(async {
